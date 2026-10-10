@@ -64,7 +64,7 @@ handle_call(_, _, S) -> {reply, ok, S}.
 handle_cast(_, S) -> {noreply, S}.
 
 handle_info(probe, #{health := H0} = S) ->
-    Peers = emquest_pop:all_peers_safe(),
+    Peers = [P || P <- emquest_pop:all_peers_safe(), is_integer(maps:get(query_port, P, undefined))],
     H1 = probe_all(Peers, H0),
     erlang:send_after(?INTERVAL, self(), probe),
     {noreply, S#{health => H1}};
