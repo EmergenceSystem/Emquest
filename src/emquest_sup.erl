@@ -63,6 +63,12 @@ init([]) ->
     %% Open the moderation-reports DETS table at boot (rather than lazily on
     %% first report) so the file is ready and errors surface early.
     _ = (catch emquest_reports:open()),
+    %% The HTTP listener is a *supervised child* of this supervisor (via
+    %% ranch:child_spec/5) rather than started imperatively with
+    %% cowboy:start_clear/3. That way, if the Ranch listener tree dies,
+    %% emquest_sup (one_for_one) relaunches it automatically — the HTTP
+    %% endpoint no longer stays down while the node keeps running.
+    ListenerChildren =
     case http_enabled() of
         true ->
             Port     = get_port(),
@@ -102,15 +108,16 @@ init([]) ->
             %% own bounded timeout well under this; this only keeps the
             %% *connection* alive long enough for that fallback to
             %% reach the client instead of the socket being cut first.
-            {ok, _} = cowboy:start_clear(emquest_listener,
-                [{port, Port}],
-                #{env => #{dispatch => Dispatch}, idle_timeout => 120000}
-            ),
             io:format("[emquest] HTTP listening on http://localhost:~p~n", [Port]),
-            io:format("[emquest] Shell: emquest_cli:query(\"...\").~n");
+            io:format("[emquest] Shell: emquest_cli:query(\"...\").~n"),
+            [ranch:child_spec(emquest_listener,
+                ranch_tcp, [{port, Port}],
+                cowboy_clear,
+                #{env => #{dispatch => Dispatch}, idle_timeout => 120000})];
         false ->
             io:format("[emquest] HTTP disabled — shell only~n"),
-            io:format("[emquest] Shell: emquest_cli:query(\"...\").~n")
+            io:format("[emquest] Shell: emquest_cli:query(\"...\").~n"),
+            []
     end,
     PopChild = #{
         id       => emquest_pop,
@@ -137,7 +144,7 @@ init([]) ->
         modules  => [emquest_health]
     },
     {ok, {#{strategy => one_for_one, intensity => 5, period => 10},
-          [PopChild, LibrarianChild, HealthChild]}}.
+          ListenerChildren ++ [PopChild, LibrarianChild, HealthChild]}}.
 
 %%====================================================================
 %% Internal
