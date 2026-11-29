@@ -21,6 +21,25 @@ kind_test() ->
               <<"qui a écrit Le Petit Prince ?"/utf8>>, <<"la recetteuse du club">>,
               <<"comment monter un PC">>, <<"tuto soudure étain"/utf8>>]].
 
+kind_table_test() ->
+    [?assertEqual(recipe, emquest_guide:kind(Q))
+     || Q <- [<<"recette tarte aux fraises">>, <<"Recettes de crêpes"/utf8>>,
+              <<"comment on fait une pâte à crêpes ?"/utf8>>,
+              <<"comment préparer un bœuf bourguignon"/utf8>>,
+              <<"comment faire des gaufres">>]],
+    [?assertEqual(howto, emquest_guide:kind(Q))
+     || Q <- [<<"comment monter un PC">>, <<"Comment changer un pneu de vélo ?"/utf8>>,
+              <<"comment faire pour installer Linux">>, <<"tuto soudure étain"/utf8>>,
+              <<"monter une étagère étape par étape"/utf8>>,
+              <<"et comment je peux réparer une fuite ?"/utf8>>]],
+    [?assertEqual(none, emquest_guide:kind(Q))
+     || Q <- [<<"histoire de la tarte tatin">>, <<"comment fonctionne un moteur électrique ?"/utf8>>,
+              <<"comment s'appelle le président du Brésil ?"/utf8>>,
+              <<"comment est mort Napoléon ?"/utf8>>, <<"comment ça marche ?"/utf8>>,
+              <<"qui a écrit Le Petit Prince ?"/utf8>>, <<"la recetteuse du club">>,
+              <<"tour eiffel">>]],
+    ?assertEqual(disabled, emquest_guide:start(<<"tour eiffel">>)).
+
 not_recipe_test() ->
     ?assertEqual(false, emquest_guide:is_recipe(<<"tour eiffel">>)),
     ?assertEqual(false, emquest_guide:is_recipe(<<"comment fonctionne un moteur">>)),
@@ -57,6 +76,18 @@ parse_750g_test() ->
     ?assertEqual([<<"https://www.750g.com/tarte-aux-fraises-r74192.htm">>,
                   <<"https://www.750g.com/tartelettes-r25087.htm">>],
                  emquest_guide:parse_750g(Html)).
+
+%% Articles only: one path segment with dashes, no special or expert pages.
+parse_wikihow_test() ->
+    Html = <<"<a href=\"https://fr.wikihow.com/assembler-un-ordinateur\">a</a>"
+             "<a href=\"https://fr.wikihow.com/Expert.e.s\">experts</a>"
+             "<a href=\"https://fr.wikihow.com/Cat%C3%A9gorie:Ordinateurs\">cat</a>"
+             "<a href=\"https://fr.wikihow.com/assembler-un-ordinateur#step\">again</a>"
+             "<a href=\"https://fr.wikihow.com/wikiHowTo?search=x\">search</a>"
+             "<a href=\"https://fr.wikihow.com/formater-un-PC\">b</a>">>,
+    ?assertEqual([<<"https://fr.wikihow.com/assembler-un-ordinateur">>,
+                  <<"https://fr.wikihow.com/formater-un-PC">>],
+                 emquest_guide:parse_wikihow(Html)).
 
 %% --- schema.org Recipe ------------------------------------------------------
 
@@ -155,6 +186,71 @@ parse_recipe_markup_text_test() ->
     ?assertEqual(<<"A \"B\"">>, maps:get(<<"name">>, R)),
     ?assertEqual([<<"x <i>">>], maps:get(<<"ingredients">>, R)).
 
+%% pixazur.fr's shape: titled steps, tools, total time.
+parse_howto_test() ->
+    Html = page(<<"{\"@context\":\"https://schema.org\",\"@type\":\"HowTo\","
+                  "\"name\":\"Monter son PC soi-m&ecirc;me\",\"totalTime\":\"PT4H\","
+                  "\"tool\":[{\"@type\":\"HowToTool\",\"name\":\"Tournevis cruciforme\"},\"Lampe\"],"
+                  "\"supply\":[{\"@type\":\"HowToSupply\",\"name\":\"P&acirc;te thermique\"}],"
+                  "\"step\":[{\"@type\":\"HowToStep\",\"position\":1,\"name\":\"Pr&eacute;parer le bo&icirc;tier\","
+                  "\"text\":\"Retirez les panneaux lat&eacute;raux.\"},"
+                  "{\"@type\":\"HowToStep\",\"name\":\"Installer le processeur\","
+                  "\"text\":\"Soulevez le levier du socket.\"}]}">>),
+    HUrl = <<"https://pixazur.fr/guide-montage-pc">>,
+    ?assertEqual({ok, #{<<"kind">> => <<"howto">>, <<"name">> => <<"Monter son PC soi-même"/utf8>>,
+                        <<"supplies">> => [<<"Pâte thermique"/utf8>>],
+                        <<"tools">> => [<<"Tournevis cruciforme">>, <<"Lampe">>],
+                        <<"total_time">> => <<"4 h">>,
+                        <<"steps">> => [#{<<"title">> => <<"Préparer le boîtier"/utf8>>,
+                                          <<"text">> => <<"Retirez les panneaux latéraux."/utf8>>},
+                                        #{<<"title">> => <<"Installer le processeur">>,
+                                          <<"text">> => <<"Soulevez le levier du socket.">>}],
+                        <<"url">> => HUrl, <<"site">> => <<"pixazur.fr">>}},
+                 emquest_guide:parse_howto(Html, HUrl)),
+    %% a HowTo is no recipe
+    ?assertEqual(none, emquest_guide:parse_recipe(Html, HUrl)).
+
+%% wikiHow's shape: sections of untitled steps, a decorated name in mainEntity.
+parse_howto_wikihow_test() ->
+    Html = page(<<"{\"@type\":\"WebPage\",\"mainEntity\":{\"@type\":\"HowTo\","
+                  "\"name\":\"Comment assembler un ordinateur (avec images) - wikiHow\","
+                  "\"step\":[{\"@type\":\"HowToSection\",\"name\":\"Choisir\",\"itemListElement\":"
+                  "[{\"@type\":\"HowToStep\",\"text\":\"D&eacute;terminez les t&acirc;ches.\"}]},"
+                  "{\"@type\":\"HowToSection\",\"name\":\"Monter\",\"itemListElement\":"
+                  "[{\"@type\":\"HowToStep\",\"text\":\"Ouvrez le bo&icirc;tier.\"},"
+                  "{\"@type\":\"HowToStep\",\"text\":\"Posez la carte m&egrave;re.\"}]}]}}">>),
+    {ok, G} = emquest_guide:parse_howto(Html, <<"https://fr.wikihow.com/assembler-un-ordinateur">>),
+    ?assertEqual(<<"Comment assembler un ordinateur">>, maps:get(<<"name">>, G)),
+    ?assertEqual(3, length(maps:get(<<"steps">>, G))),
+    ?assertEqual([<<"Choisir">>, <<"Monter">>],
+                 [maps:get(<<"name">>, S) || S <- maps:get(<<"sections">>, G)]),
+    ?assertNot(maps:is_key(<<"supplies">>, G)),
+    ?assertNot(maps:is_key(<<"tools">>, G)),
+    ?assertNot(maps:is_key(<<"total_time">>, G)),
+    ?assertEqual(<<"fr.wikihow.com">>, maps:get(<<"site">>, G)).
+
+%% A long untitled step (wikiHow: an action, then its explanation) is titled by
+%% its first sentence, so the action reads first; a short one stays as is.
+parse_howto_long_step_test() ->
+    Long = <<"Téléchargez la distribution Linux de votre choix. Les distributions sont "
+             "disponibles en téléchargement libre sous forme d'images disques. Vous pourrez "
+             "les trouver sur les sites des communautés qui les distribuent."/utf8>>,
+    Html = page(<<"{\"@type\":\"HowTo\",\"name\":\"Installer Linux\",\"step\":[{\"text\":\"",
+                  Long/binary, "\"},{\"text\":\"Red&eacute;marrez.\"}]}">>),
+    {ok, G} = emquest_guide:parse_howto(Html, ?URL),
+    ?assertEqual([#{<<"title">> => <<"Téléchargez la distribution Linux de votre choix."/utf8>>,
+                    <<"text">> => <<"Les distributions sont disponibles en téléchargement libre sous forme "
+                                    "d'images disques. Vous pourrez les trouver sur les sites des "
+                                    "communautés qui les distribuent."/utf8>>},
+                  #{<<"text">> => <<"Redémarrez."/utf8>>}],
+                 maps:get(<<"steps">>, G)).
+
+%% A tutorial needs 2 steps at least.
+parse_howto_too_short_test() ->
+    ?assertEqual(none, emquest_guide:parse_howto(
+                         page(<<"{\"@type\":\"HowTo\",\"name\":\"x\",\"step\":[{\"text\":\"un\"}]}">>),
+                         ?URL)).
+
 duration_test() ->
     ?assertEqual(<<"1 h 30 min">>, emquest_guide:duration(<<"PT1H30M">>)),
     ?assertEqual(<<"45 min">>, emquest_guide:duration(<<"PT45M">>)),
@@ -184,6 +280,43 @@ relevant_test() ->
                                       <<"gateau chocolat noisettes amandes">>)),
     %% no subject: any
     ?assert(emquest_guide:relevant(C(<<"Tout">>, <<"https://x.fr/t">>), none)).
+
+relevant_howto_test() ->
+    G = fun(Name) -> #{<<"name">> => Name, <<"url">> => <<"https://x.fr/a">>} end,
+    H = fun(Name) -> #{<<"kind">> => <<"howto">>, <<"name">> => Name,
+                       <<"url">> => <<"https://x.fr/a">>} end,
+    Pc = emquest_guide:topic(<<"comment monter un PC">>),
+    ?assert(emquest_guide:relevant(H(<<"Guide montage PC : monter son PC étape par étape"/utf8>>), Pc)),
+    ?assertNot(emquest_guide:relevant(
+                 #{<<"kind">> => <<"howto">>, <<"name">> => <<"Comment augmenter la RAM sur un PC">>,
+                   <<"url">> => <<"https://fr.wikihow.com/augmenter-la-RAM-sur-un-PC">>}, Pc)),
+    ?assertNot(emquest_guide:relevant(H(<<"Comment changer un pneu de voiture">>),
+                                      emquest_guide:topic(<<"comment changer un pneu de vélo"/utf8>>))),
+    %% 4 subject words or more: one may be missing
+    ?assert(emquest_guide:relevant(H(<<"Monter son PC gamer">>),
+                                   emquest_guide:topic(<<"comment monter un PC gamer silencieux">>))),
+    %% a tutorial's title with more than 2 words beyond the subject is another task
+    ?assertNot(emquest_guide:relevant(H(<<"Comment monter un PC virtuel sur votre périphérique USB"/utf8>>), Pc)),
+    ?assert(emquest_guide:relevant(H(<<"Comment installer Linux: 13 étapes"/utf8>>),
+                                   emquest_guide:topic(<<"comment installer Linux">>))),
+    ?assert(emquest_guide:relevant(H(<<"Comment faire pousser un plant de tomate">>),
+                                   emquest_guide:topic(<<"comment planter des tomates">>))),
+    ?assert(emquest_guide:relevant(H(<<"Monter son PC soi-même"/utf8>>), Pc)),
+    %% a few synonyms count: wikiHow says "remplacer", "nouer", "ordinateur"
+    Velo = emquest_guide:topic(<<"comment changer un pneu de vélo"/utf8>>),
+    ?assert(emquest_guide:relevant(H(<<"Comment remplacer le pneu d'un vélo"/utf8>>), Velo)),
+    ?assert(emquest_guide:relevant(H(<<"Comment nouer une cravate">>),
+                                   emquest_guide:topic(<<"tuto noeud de cravate">>))),
+    ?assert(emquest_guide:relevant(H(<<"Comment assembler un ordinateur">>), Pc)),
+    ?assertNot(emquest_guide:relevant(H(<<"Comment formater un PC">>), Pc)),
+    ?assertNot(emquest_guide:relevant(H(<<"Comment remplacer le pneu d'une voiture">>), Velo)),
+    %% synonyms are for tutorials: a recipe title keeps the plain rule
+    ?assertNot(emquest_guide:relevant(G(<<"Comment assembler un ordinateur">>), Pc)).
+
+synonym_topic_test() ->
+    ?assertEqual(<<"assembler ordinateur">>, emquest_guide:synonym_topic(<<"comment monter un PC">>)),
+    ?assertEqual(none, emquest_guide:synonym_topic(<<"tuto soudure étain"/utf8>>)),
+    ?assertEqual(none, emquest_guide:synonym_topic(<<"et la recette ?">>)).
 
 %% --- finding one ------------------------------------------------------------
 
@@ -251,6 +384,75 @@ off_subject_test() ->
     ?assertMatch({ok, #{<<"name">> := <<"Tarte aux fraises">>}},
                  emquest_guide:find(<<"recette tarte aux fraises">>,
                                     #{fetch => Fetch, deadline => now_ms() + 2000})).
+
+%% wikiHow lists its results in no useful order: the links naming the subject
+%% are the ones fetched, even when they come after the first 3 results.
+find_howto_filters_links_test() ->
+    Links = iolist_to_binary(
+              [["<a href=\"https://fr.wikihow.com/", P, "\">x</a>"]
+               || P <- ["assortir-une-cravate", "confectionner-une-cravate", "faire-des-noeuds",
+                        "nettoyer-une-cravate", "nouer-une-cravate"]]),
+    Fetch = fun(<<"https://fr.wikihow.com/wikiHowTo?search=", _/binary>>) -> {ok, Links};
+               (<<"https://fr.wikihow.com/nouer-une-cravate">>) ->
+                    {ok, howto_page(<<"Comment nouer une cravate">>)};
+               (U) -> error({fetched, U})
+            end,
+    ?assertMatch({ok, #{<<"name">> := <<"Comment nouer une cravate">>}},
+                 emquest_guide:find(<<"tuto noeud de cravate">>,
+                                    #{fetch => Fetch, deadline => now_ms() + 2000})).
+
+howto_page(Name) ->
+    page(<<"{\"@type\":\"HowTo\",\"name\":\"", Name/binary, "\",\"step\":"
+           "[{\"text\":\"Installez le processeur.\"},{\"text\":\"Fixez la carte mère.\"}]}"/utf8>>).
+
+%% A tutorial question searches wikiHow (not the recipe sites), with the
+%% question's words and with their synonyms.
+find_howto_test() ->
+    Self = self(),
+    Fetch = fun(<<"https://fr.wikihow.com/wikiHowTo?search=", Q/binary>>) ->
+                    Self ! {wikihow, Q},
+                    {ok, <<"<a href=\"https://fr.wikihow.com/monter-un-PC\">a</a>">>};
+               (<<"https://fr.wikihow.com/monter-un-PC">>) -> {ok, howto_page(<<"Comment monter un PC">>)};
+               (U) -> error({unexpected, U})
+            end,
+    {ok, G} = emquest_guide:find(<<"comment monter un PC ?">>,
+                                 #{fetch => Fetch, deadline => now_ms() + 2000}),
+    ?assertMatch(#{<<"kind">> := <<"howto">>, <<"name">> := <<"Comment monter un PC">>,
+                   <<"site">> := <<"fr.wikihow.com">>,
+                   <<"url">> := <<"https://fr.wikihow.com/monter-un-PC">>}, G),
+    Asked = lists:sort([receive {wikihow, W} -> W after 500 -> none end || _ <- [1, 2]]),
+    ?assertEqual([<<"assembler%20ordinateur">>, <<"monter%20pc">>], Asked).
+
+%% wikiHow titles its articles in its own words: the synonym search answers
+%% when the question's own results are about another task, and comes after
+%% the question's own search when both answer.
+find_howto_by_synonyms_test() ->
+    Fetch = fun(<<"https://fr.wikihow.com/wikiHowTo?search=", Q/binary>>) ->
+                    case Q of
+                        <<"monter%20pc">> ->
+                            {ok, <<"<a href=\"https://fr.wikihow.com/formater-un-PC\">f</a>">>};
+                        <<"assembler%20ordinateur">> ->
+                            {ok, <<"<a href=\"https://fr.wikihow.com/assembler-un-ordinateur\">a</a>">>}
+                    end;
+               (<<"https://fr.wikihow.com/formater-un-PC">>) -> {ok, howto_page(<<"Comment formater un PC">>)};
+               (<<"https://fr.wikihow.com/assembler-un-ordinateur">>) ->
+                    {ok, howto_page(<<"Comment assembler un ordinateur">>)}
+            end,
+    {ok, G} = emquest_guide:find(<<"comment monter un PC">>,
+                                 #{fetch => Fetch, deadline => now_ms() + 2000}),
+    ?assertEqual(<<"Comment assembler un ordinateur">>, maps:get(<<"name">>, G)),
+    Both = fun(<<"https://fr.wikihow.com/wikiHowTo?search=monter%20pc">>) ->
+                   timer:sleep(30),
+                   {ok, <<"<a href=\"https://fr.wikihow.com/monter-un-PC\">a</a>">>};
+              (<<"https://fr.wikihow.com/wikiHowTo?search=", _/binary>>) ->
+                   {ok, <<"<a href=\"https://fr.wikihow.com/assembler-un-ordinateur\">a</a>">>};
+              (<<"https://fr.wikihow.com/monter-un-PC">>) -> {ok, howto_page(<<"Comment monter un PC">>)};
+              (<<"https://fr.wikihow.com/assembler-un-ordinateur">>) ->
+                   {ok, howto_page(<<"Comment assembler un ordinateur">>)}
+           end,
+    {ok, G2} = emquest_guide:find(<<"comment monter un PC">>,
+                                  #{fetch => Both, deadline => now_ms() + 2000}),
+    ?assertEqual(<<"Comment monter un PC">>, maps:get(<<"name">>, G2)).
 
 find_none_test() ->
     NoSite = fun(_) -> error end,
@@ -327,6 +529,10 @@ allow_list_test() ->
     ?assert(emquest_guide:allowed(<<"https://www.marmiton.org/recettes/recette_x_1.aspx">>)),
     ?assert(emquest_guide:allowed(<<"https://marmiton.org/recettes/recette_x_1.aspx">>)),
     ?assert(emquest_guide:allowed(<<"https://www.750g.com/x-r1.htm">>)),
+    ?assert(emquest_guide:allowed(<<"https://fr.wikihow.com/assembler-un-ordinateur">>)),
+    ?assertNot(emquest_guide:allowed(<<"http://fr.wikihow.com/assembler-un-ordinateur">>)),
+    ?assertNot(emquest_guide:allowed(<<"https://fr.wikihow.com.evil.example/x">>)),
+    ?assertNot(emquest_guide:allowed(<<"https://de.wikihow.com/x">>)),
     ?assertNot(emquest_guide:allowed(<<"http://www.marmiton.org/recettes/recette_x_1.aspx">>)),
     ?assertNot(emquest_guide:allowed(<<"https://evil.example/recettes/recette_x_1.aspx">>)),
     ?assertNot(emquest_guide:allowed(<<"https://www.marmiton.org.evil.example/x">>)),

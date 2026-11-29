@@ -3,13 +3,14 @@
 
 -export([all/0, init_per_suite/1, end_per_suite/1,
          init_per_testcase/2, end_per_testcase/2]).
--export([card_live/1, card_not_recipe/1, card_cached/1, card_slow/1, card_miss_cached/1]).
+-export([card_live/1, card_not_recipe/1, card_cached/1, card_slow/1, card_miss_cached/1,
+         card_howto/1]).
 
 -define(QPORT, 19631).
 -define(RPORT, 19632).
 -define(WPORT, 19633).
 
-all() -> [card_live, card_not_recipe, card_cached, card_slow, card_miss_cached].
+all() -> [card_live, card_not_recipe, card_cached, card_slow, card_miss_cached, card_howto].
 
 init_per_suite(Config) ->
     application:ensure_all_started(cowboy),
@@ -35,6 +36,7 @@ init_per_testcase(_Case, Config) ->
     application:set_env(emquest, guide_marmiton_url,
                         "http://localhost:19632/recettes/recherche.aspx?aqt="),
     application:set_env(emquest, guide_750g_url, "http://localhost:19632/recherche/?q="),
+    application:set_env(emquest, guide_wikihow_url, "http://localhost:19632/wikiHowTo?search="),
     application:set_env(emquest, mock_recipe_hits, 0),
     application:set_env(emquest, mock_recipe_slow, false),
     Config.
@@ -44,7 +46,7 @@ end_per_testcase(_Case, _Config) ->
     cowboy:stop_listener(card_recipe_listener),
     cowboy:stop_listener(card_wiki_listener),
     [application:unset_env(emquest, K)
-     || K <- [evidence_wiki_url, guide_marmiton_url, guide_750g_url,
+     || K <- [evidence_wiki_url, guide_marmiton_url, guide_750g_url, guide_wikihow_url,
               mock_recipe_hits, mock_recipe_slow, guide_timeout_ms]],
     ok.
 
@@ -155,3 +157,16 @@ card_miss_cached(_Config) ->
             H = hits(),
             ok
     end.
+
+%% A tutorial question gets a howto card from wikiHow's HowTo data: the first
+%% search result is another task (rejected), the second names the subject
+%% through a synonym ("assembler un ordinateur" for "monter un pc").
+card_howto(_Config) ->
+    Resp = post(fresh(<<"comment monter un pc">>)),
+    1 = count(Resp, <<"\"type\":\"card\"">>),
+    {match, _} = re:run(Resp, <<"\"kind\":\"howto\"">>),
+    {match, _} = re:run(Resp, <<"\"name\":\"Comment assembler un ordinateur\"">>),
+    true = pos(Resp, <<"\"tools\":[\"Tournevis\"]">>) =/= none,
+    nomatch = re:run(Resp, <<"formater">>),
+    true = hits() > 0,
+    ok.

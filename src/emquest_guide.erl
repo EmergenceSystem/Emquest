@@ -1,5 +1,5 @@
 %%%-------------------------------------------------------------------
-%%% @doc emquest_guide - recipe cards from schema.org data.
+%%% @doc emquest_guide - recipe and tutorial cards from schema.org data.
 %%%
 %%% Search results give links, not the recipe itself. Recipe sites publish
 %%% theirs as schema.org JSON-LD (name, ingredients, steps, yield, times),
@@ -13,7 +13,14 @@
 %%% check is lexical: the encoder ranks short titles poorly ("Tarte au
 %%% citron" closer to "recette tarte aux fraises" than "Tarte aux Fraises").
 %%%
-%%% Port of the recipe part of kobold's `kobold_guide'. The worker is
+%%% A tutorial question ("comment monter un PC", "tuto changer un pneu de
+%%% velo") is answered the same way from wikiHow's search and the schema.org
+%%% HowTo (steps, supplies, tools, total time) of the articles it lists. The
+%%% search is asked with the question's words and, when some have a known
+%%% synonym, with those too ("monter pc" -> "assembler ordinateur"): wikiHow
+%%% titles its articles in its own words.
+%%%
+%%% Port of kobold's `kobold_guide'. The worker is
 %%% started with `start/1' and collected with `await/2', like
 %%% `emquest_wiki'.
 %%% @end
@@ -21,8 +28,8 @@
 -module(emquest_guide).
 
 -export([start/1, await/2, find/2,
-         is_recipe/1, topic/1, relevant/2,
-         parse_marmiton/1, parse_750g/1, parse_recipe/2,
+         kind/1, is_recipe/1, is_howto/1, topic/1, synonym_topic/1, relevant/2,
+         parse_marmiton/1, parse_750g/1, parse_wikihow/1, parse_recipe/2, parse_howto/2,
          duration/1, allowed/1, clean/1]).
 %% Test hook: run an arbitrary fun in the worker.
 -export([start_with/1]).
@@ -33,6 +40,7 @@
 
 -define(MARMITON_URL, "https://www.marmiton.org/recettes/recherche.aspx?aqt=").
 -define(G750_URL, "https://www.750g.com/recherche/?q=").
+-define(WIKIHOW_URL, "https://fr.wikihow.com/wikiHowTo?search=").
 -define(USER_AGENT, "Emquest/1.0 (+https://emergence.roques.me)").
 %% Result pages tried at most, from each site's search.
 -define(SITE_PAGES, 3).
@@ -48,6 +56,17 @@
                   <<"faciles">>, <<"simple">>, <<"simples">>, <<"rapide">>, <<"rapides">>,
                   <<"maison">>, <<"complet">>, <<"complete">>, <<"debutant">>, <<"debutants">>,
                   <<"soi-meme">>, <<"meme">>, <<"comment">>, <<"faire">>, <<"pas">>]).
+%% Title words that add nothing to a tutorial's task (normalised).
+-define(FILLER, [<<"votre">>, <<"vos">>, <<"mon">>, <<"mes">>, <<"ton">>, <<"tes">>, <<"notre">>,
+                 <<"nos">>, <<"soi">>, <<"sans">>, <<"tout">>, <<"tous">>, <<"toute">>, <<"toutes">>,
+                 <<"tres">>, <<"plus">>, <<"bien">>, <<"meilleur">>, <<"meilleure">>, <<"images">>,
+                 <<"photos">>, <<"wikihow">>]).
+%% Two-letter words that name a subject ("monter un PC").
+-define(SHORT_SUBJECTS, [<<"pc">>, <<"tv">>]).
+%% Title words beyond the subject a tutorial may have.
+-define(MAX_EXTRA, 2).
+%% A tutorial has this many steps at least.
+-define(MIN_STEPS, 2).
 %% A step longer than this (characters) is titled by its first sentence when
 %% that one is at most ?STEP_TITLE long.
 -define(LONG_STEP, 200).
@@ -58,10 +77,11 @@
 %%--------------------------------------------------------------------
 
 %% @doc Start the search for Query; `disabled' when `[guide] enabled' is
-%% off or Query is not a recipe question (nothing is fetched then).
+%% off or Query is neither a recipe nor a tutorial question (nothing is
+%% fetched then).
 -spec start(binary()) -> handle() | disabled.
 start(Query) ->
-    case is_recipe(Query) andalso emconf:get_bool("guide", "enabled", true) of
+    case kind(Query) =/= none andalso emconf:get_bool("guide", "enabled", true) of
         true ->
             Deadline = erlang:monotonic_time(millisecond)
                            + emconf:get_int("guide", "timeout_ms", 8000),
@@ -104,34 +124,49 @@ await({Ref, Pid}, Deadline) ->
 %% Finding one
 %%--------------------------------------------------------------------
 
-%% @doc The recipe card for a recipe question, `none' otherwise. Fetch
+%% @doc The card for a recipe or tutorial question, `none' otherwise. Fetch
 %% (Url -> {ok, Html} | error) is injected; Deadline is an absolute
 %% erlang:monotonic_time(millisecond) value.
 -spec find(binary(), #{fetch := fun((binary()) -> {ok, binary()} | error),
                        deadline := integer()}) -> {ok, card()} | none.
 find(Query, #{fetch := Fetch, deadline := Deadline}) ->
-    case is_recipe(Query) of
-        false -> none;
-        true ->
+    case kind(Query) of
+        none -> none;
+        Kind ->
             Stop = Deadline - ?RESERVE,
             Topic = topic(Query),
-            Term = uri_string:quote(case Topic of
-                                        none -> string:trim(Query);
-                                        T -> T
-                                    end),
-            Sites = [{<<(base(guide_marmiton_url, ?MARMITON_URL))/binary, Term/binary>>,
-                      fun parse_marmiton/1},
-                     {<<(base(guide_750g_url, ?G750_URL))/binary, Term/binary>>,
-                      fun parse_750g/1}],
+            Sites = searches(Kind, Query, Topic),
             Self = self(),
             Tag = make_ref(),
-            Pids = [spawn_link(fun() -> Self ! {Tag, I, site_card(Fetch, Url, Parse, Topic, Stop)} end)
+            Pids = [spawn_link(fun() ->
+                                   Self ! {Tag, I, site_card(Fetch, Kind, Url, Parse, Topic, Stop)}
+                               end)
                     || {I, {Url, Parse}} <- lists:enumerate(Sites)],
             try first_site(Tag, length(Sites), 1, Stop)
             after
                 [kill_linked(P) || P <- Pids],
                 flush(Tag)
             end
+    end.
+
+%% The searches of a kind, in result order: Marmiton then 750g for a recipe;
+%% wikiHow with the question's words then with their synonyms for a tutorial.
+searches(Kind, Query, Topic) ->
+    Term = uri_string:quote(case Topic of
+                                none -> string:trim(Query);
+                                T -> T
+                            end),
+    case Kind of
+        recipe ->
+            [{<<(base(guide_marmiton_url, ?MARMITON_URL))/binary, Term/binary>>, fun parse_marmiton/1},
+             {<<(base(guide_750g_url, ?G750_URL))/binary, Term/binary>>, fun parse_750g/1}];
+        howto ->
+            Wh = base(guide_wikihow_url, ?WIKIHOW_URL),
+            Syn = case synonym_topic(Query) of
+                      none -> [];
+                      T2 -> [{<<Wh/binary, (uri_string:quote(T2))/binary>>, fun parse_wikihow/1}]
+                  end,
+            [{<<Wh/binary, Term/binary>>, fun parse_wikihow/1} | Syn]
     end.
 
 %% The first site, in order, that answered with a card. A site that has not
@@ -146,22 +181,30 @@ first_site(Tag, N, I, Stop) ->
         first_site(Tag, N, I + 1, Stop)
     end.
 
-site_card(Fetch, SearchUrl, Parse, Topic, Stop) ->
+site_card(Fetch, Kind, SearchUrl, Parse, Topic, Stop) ->
     try Fetch(SearchUrl) of
-        {ok, Html} -> first_card(lists:sublist(Parse(Html), ?SITE_PAGES), Fetch, Topic, Stop);
+        {ok, Html} -> first_card(lists:sublist(candidates(Kind, Parse(Html), Topic), ?SITE_PAGES),
+                                 Fetch, Kind, Topic, Stop);
         _ -> none
     catch _:_ -> none
     end.
 
+%% wikiHow's search lists its results in no useful order (the article that
+%% fits may come 7th), so a tutorial's candidates are the links whose address
+%% already names the subject; recipe sites rank theirs, which are kept as is.
+candidates(howto, Urls, Topic) when Topic =/= none ->
+    [U || U <- Urls, relevant(#{<<"kind">> => <<"howto">>, <<"url">> => U}, Topic)];
+candidates(_, Urls, _) -> Urls.
+
 %% All pages fetched at once; the answers are read in result order, so a
 %% later page answering first does not win.
-first_card(Urls, Fetch, Topic, Stop) ->
+first_card(Urls, Fetch, Kind, Topic, Stop) ->
     Self = self(),
     Tag = make_ref(),
     Pids = [spawn_link(fun() ->
                       R = try
                               {ok, Html} = Fetch(U),
-                              {ok, Card} = parse_recipe(Html, U),
+                              {ok, Card} = parse_card(Kind, Html, U),
                               true = relevant(Card, Topic),
                               {ok, Card}
                           catch _:_ -> none
@@ -200,6 +243,15 @@ pick([U | Rest], Tag, Stop) ->
 %% Which questions, which subject
 %%--------------------------------------------------------------------
 
+%% @doc recipe, howto, or none. A recipe question is never a tutorial one.
+-spec kind(binary()) -> recipe | howto | none.
+kind(Question) ->
+    case {is_recipe(Question), is_howto(Question)} of
+        {true, _} -> recipe;
+        {false, true} -> howto;
+        _ -> none
+    end.
+
 %% @doc Whether Question asks for a recipe ("recette ...", "comment faire
 %% des ...").
 -spec is_recipe(binary()) -> boolean().
@@ -209,6 +261,19 @@ is_recipe(Question) ->
            "|\\bcomment (?:on )?(?:fai[st]|faire|prepar\\w*|cuisin\\w*|reussi\\w*) "
            "(?:un|une|des|du|de|le|la|les|l')",
            [unicode]) =/= nomatch.
+
+%% @doc A tutorial question: "tuto ...", "etape par etape", or "comment"
+%% followed by an action ("comment monter un PC"), not by an explanation
+%% ("comment fonctionne ...", "comment s'appelle ...", "comment est ...").
+-spec is_howto(binary()) -> boolean().
+is_howto(Question) ->
+    N = norm(Question),
+    re:run(N, "\\b(?:tutos?|tutoriels?|etape par etape|pas a pas)\\b", [unicode]) =/= nomatch
+        orelse re:run(N, "^\\s*(?:et\\s+)?comment\\s+(?:on\\s+|faire\\s+pour\\s+|je\\s+(?:peux\\s+|dois\\s+)?)?"
+                         "(?!fonctionn|march|s'appel|appel|est\\b|sont\\b|etai|va\\b|vont\\b|dit\\b"
+                         "|ca\\b|cela\\b|savoir|expliqu|se fait|se passe|il\\b|elle\\b|ils\\b|elles\\b"
+                         "|on\\b|faire\\b)[a-z]",
+                      [unicode]) =/= nomatch.
 
 %% @doc The subject a question names, without its frame ("recette tarte aux
 %% fraises" -> "tarte fraises"), or none ("et la recette ?").
@@ -220,7 +285,13 @@ topic(Question) ->
     end.
 
 topic_words(Question) ->
-    [W || W <- emquest_wiki:search_terms(Question), not lists:member(norm(W), ?FRAMING)].
+    [W || W <- terms(Question), not lists:member(norm(W), ?FRAMING)].
+
+%% The words of Text that carry meaning (lowercased, in order, once each):
+%% the search terms, plus the short subjects the encoder's filter drops.
+terms(Text) ->
+    Raw = re:split(string:lowercase(Text), "[^\\p{L}\\p{N}]+", [unicode, ucp, {return, binary}]),
+    dedup([W || W <- Raw, emquest_evidence:words(W) =/= [] orelse lists:member(W, ?SHORT_SUBJECTS)], []).
 
 %%--------------------------------------------------------------------
 %% Relevance
@@ -228,7 +299,9 @@ topic_words(Question) ->
 
 %% @doc Whether the card's name or address names the subject: every subject
 %% word (by its first 4 letters) appears in them, all but one when the
-%% subject has 4 words or more. No subject accepts any card.
+%% subject has 4 words or more. A tutorial's title may have 2 words at most
+%% beyond the subject, and its words may be synonyms of the subject's
+%% ("remplacer" for "changer"). No subject accepts any card.
 -spec relevant(card(), binary() | none) -> boolean().
 relevant(_Card, none) -> true;
 relevant(Card, Topic) ->
@@ -248,20 +321,80 @@ relevant(Card, Topic) ->
     Words = [norm(W) || W <- re:split(<<Name/binary, " ", Path/binary>>,
                                       "[^\\p{L}\\p{N}]+", [unicode, ucp, {return, binary}]),
                         W =/= <<>>],
-    Missing = length([S || S <- Stems, not lists:any(fun(W) -> matches(W, S) end, Words)]),
-    Missing =:= 0 orelse (length(Stems) >= 4 andalso Missing =< 1).
+    Kind = card_kind(Card),
+    Missing = length([S || S <- Stems, not lists:any(fun(W) -> matches(Kind, W, S) end, Words)]),
+    (Missing =:= 0 orelse (length(Stems) >= 4 andalso Missing =< 1))
+        andalso (Kind =:= recipe orelse extra_words(Name, Stems) =< ?MAX_EXTRA).
+
+card_kind(#{<<"kind">> := <<"howto">>}) -> howto;
+card_kind(_) -> recipe.
+
+%% Words of a tutorial's title beyond the subject: "Comment monter un PC
+%% virtuel sur votre peripherique USB" is another task than "monter un PC".
+%% Recipe titles are left alone: they often describe the dish at length.
+extra_words(Name, Stems) ->
+    Ws = [N || W <- terms(Name),
+               N <- [norm(W)],
+               string:length(N) >= 3,
+               re:run(N, "^[0-9]+$") =:= nomatch,
+               not lists:member(N, ?FRAMING ++ ?FILLER),
+               not lists:any(fun(S) -> matches(howto, N, S) end, Stems)],
+    length(Ws).
 
 stem(W) -> string:slice(norm(W), 0, 4).
 
-%% Whether title word W stands for subject stem S.
-matches(W, S) -> string:prefix(W, S) =/= nomatch.
+%% Whether title word W stands for subject stem S: it starts with S (a
+%% tutorial's also with the stem of one of S's few synonyms).
+matches(recipe, W, S) -> string:prefix(W, S) =/= nomatch;
+matches(howto, W, S) -> lists:any(fun(Alt) -> string:prefix(W, Alt) =/= nomatch end, alternatives(S)).
+
+alternatives(S) ->
+    case [G || G <- synonyms(), lists:member(S, G)] of
+        [G | _] -> G;
+        [] -> [S]
+    end.
+
+%% Stems of words tutorial titles use for one another. Few and safe: a wrong
+%% one passes another task off as the one asked.
+synonyms() -> [[stem(W) || W <- Group] || Group <- synonym_words()].
+
+synonym_words() ->
+    [[<<"changer">>, <<"remplacer">>],
+     [<<"monter">>, <<"assembler">>, <<"construire">>],
+     [<<"reparer">>, <<"depanner">>],
+     [<<"nettoyer">>, <<"laver">>],
+     [<<"noeud">>, <<"nouer">>],
+     [<<"planter">>, <<"cultiver">>],
+     [<<"pc">>, <<"ordinateur">>, <<"ordi">>],
+     [<<"velo">>, <<"bicyclette">>],
+     [<<"voiture">>, <<"automobile">>],
+     [<<"cablage">>, <<"cable">>, <<"brancher">>, <<"branchez">>, <<"connecteur">>, <<"connecter">>]].
+
+%% @doc The subject in synonyms: each word with a synonym replaced by the
+%% first other word of its group ("monter pc" -> "assembler ordinateur");
+%% none when no word has one.
+-spec synonym_topic(binary()) -> binary() | none.
+synonym_topic(Question) ->
+    Words = topic_words(Question),
+    Alt = [case [G || G <- synonym_words(), lists:member(stem(W), [stem(X) || X <- G])] of
+               [G | _] ->
+                   case [X || X <- G, stem(X) =/= stem(W)] of
+                       [X | _] -> X;
+                       [] -> W
+                   end;
+               [] -> W
+           end || W <- Words],
+    case Alt =:= Words orelse Words =:= [] of
+        true -> none;
+        false -> iolist_to_binary(lists:join(<<" ">>, Alt))
+    end.
 
 %%--------------------------------------------------------------------
 %% Fetching
 %%--------------------------------------------------------------------
 
 %% @doc Whether Url may be fetched: https (http only when the configured
-%% base URL is http, as in tests), on the host of one of the two base URLs
+%% base URL is http, as in tests), on the host of one of the three base URLs
 %% (a `www.' prefix optional), on its port.
 -spec allowed(binary()) -> boolean().
 allowed(Url) when is_binary(Url) ->
@@ -293,7 +426,8 @@ origins() ->
                   [{S, Hs, maps:get(port, M, default_port(S))}];
               _ -> []
           end
-      end, [base(guide_marmiton_url, ?MARMITON_URL), base(guide_750g_url, ?G750_URL)]).
+      end, [base(guide_marmiton_url, ?MARMITON_URL), base(guide_750g_url, ?G750_URL),
+            base(guide_wikihow_url, ?WIKIHOW_URL)]).
 
 default_port(<<"https">>) -> 443;
 default_port(<<"http">>) -> 80;
@@ -418,6 +552,13 @@ parse_750g(Html) ->
     Origin = origin(guide_750g_url, ?G750_URL),
     links(Html, "href=\"(?:" ++ re_escape(Origin) ++ ")?(/[^\"]+-r[0-9]+\\.htm)\"", Origin).
 
+%% @doc Article links of wikiHow's search page: one path segment with dashes
+%% ("/assembler-un-ordinateur"), not special pages.
+-spec parse_wikihow(binary()) -> [binary()].
+parse_wikihow(Html) ->
+    Origin = origin(guide_wikihow_url, ?WIKIHOW_URL),
+    links(Html, "href=\"" ++ re_escape(Origin) ++ "(/[^\"?#/:.]+-[^\"?#/:.]+)\"", Origin).
+
 links(Html, Re, Origin) ->
     case re:run(Html, Re, [global, {capture, all_but_first, binary}]) of
         nomatch -> [];
@@ -442,7 +583,17 @@ dedup([U | Rest], Acc) ->
 %% @doc The first JSON-LD Recipe of the page with ingredients and steps, as
 %% a card (binary keys, `url' and `site' from Url).
 -spec parse_recipe(binary(), binary()) -> {ok, card()} | none.
-parse_recipe(Html, Url) ->
+parse_recipe(Html, Url) -> parse_card(recipe, Html, Url).
+
+%% @doc The first JSON-LD HowTo of the page with at least 2 steps, as a card.
+-spec parse_howto(binary(), binary()) -> {ok, card()} | none.
+parse_howto(Html, Url) -> parse_card(howto, Html, Url).
+
+parse_card(Kind, Html, Url) ->
+    Type = case Kind of
+               recipe -> <<"Recipe">>;
+               howto -> <<"HowTo">>
+           end,
     Blocks = case re:run(Html, "<script[^>]*application/ld\\+json[^>]*>(.*?)</script>",
                          [global, dotall, caseless, {capture, all_but_first, binary}]) of
                  nomatch -> [];
@@ -451,8 +602,8 @@ parse_recipe(Html, Url) ->
     Cards = [C || B <- Blocks,
                   Json <- [decode(string:trim(B))],
                   Node <- ld_nodes(Json),
-                  has_type(Node, <<"Recipe">>),
-                  {ok, C} <- [recipe(Node)]],
+                  has_type(Node, Type),
+                  {ok, C} <- [card(Kind, Node)]],
     case Cards of
         [C | _] -> {ok, C#{<<"url">> => Url, <<"site">> => host(Url)}};
         [] -> none
@@ -477,20 +628,37 @@ has_type(#{<<"@type">> := T}, T) -> true;
 has_type(#{<<"@type">> := Ts}, T) when is_list(Ts) -> lists:member(T, Ts);
 has_type(_, _) -> false.
 
-recipe(N) ->
+card(howto, N) ->
+    {Steps, Sections} = steps_and_sections(maps:get(<<"step">>, N, [])),
+    case length(Steps) >= ?MIN_STEPS of
+        true ->
+            Base = with_sections(#{<<"kind">> => <<"howto">>, <<"name">> => title(N),
+                                   <<"steps">> => Steps}, Sections),
+            Listed = [{<<"supplies">>, names(maps:get(<<"supply">>, N, []))},
+                      {<<"tools">>, names(maps:get(<<"tool">>, N, []))}],
+            Base1 = lists:foldl(fun({_, []}, Acc) -> Acc;
+                                   ({K, L}, Acc) -> Acc#{K => L}
+                                end, Base, Listed),
+            Card = case duration(text(maps:get(<<"totalTime">>, N, <<>>))) of
+                       undefined -> Base1;
+                       D -> Base1#{<<"total_time">> => D}
+                   end,
+            {ok, Card};
+        false -> none
+    end;
+card(recipe, N) ->
     Ingredients = names(maps:get(<<"recipeIngredient">>, N, [])),
     {Steps, Sections} = steps_and_sections(maps:get(<<"recipeInstructions">>, N, [])),
     case {Ingredients, Steps} of
         {[_ | _], [_ | _]} ->
             Base = #{<<"kind">> => <<"recipe">>, <<"name">> => title(N),
                      <<"ingredients">> => Ingredients, <<"steps">> => Steps},
-            Base1 = case Sections of
-                        [] -> Base;
-                        _ -> Base#{<<"sections">> => Sections}
-                    end,
-            {ok, optional(N, Base1)};
+            {ok, optional(N, with_sections(Base, Sections))};
         _ -> none
     end.
+
+with_sections(Card, []) -> Card;
+with_sections(Card, Sections) -> Card#{<<"sections">> => Sections}.
 
 optional(N, Card) ->
     Vals = [{K, V} || {K, V} <- [{<<"yield">>, yield(maps:get(<<"recipeYield">>, N, null))},
@@ -503,10 +671,15 @@ optional(N, Card) ->
 title(N) ->
     strip_seo(clean(text(maps:get(<<"name">>, N, maps:get(<<"headline">>, N, <<>>))))).
 
-%% Marmiton titles end with " : la meilleure recette".
+%% Marmiton titles end with " : la meilleure recette", wikiHow's with
+%% " (avec images) - wikiHow".
 strip_seo(Name) ->
-    re:replace(Name, <<"\s*:\s*la meilleure recette\s*$"/utf8>>, <<>>,
-               [caseless, unicode, {return, binary}]).
+    N1 = re:replace(Name, <<"\s*:\s*la meilleure recette\s*$"/utf8>>, <<>>,
+                    [caseless, unicode, {return, binary}]),
+    N2 = re:replace(N1, <<"\s*[-|\x{2013}]\s*wikiHow\s*$"/utf8>>, <<>>,
+                    [caseless, unicode, {return, binary}]),
+    string:trim(re:replace(N2, <<"\s*\\(avec images\\)\s*$"/utf8>>, <<>>,
+                           [caseless, unicode, {return, binary}])).
 
 %% Ingredients: strings or objects with a name.
 names(X) ->

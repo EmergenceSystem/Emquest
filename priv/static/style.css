@@ -925,7 +925,7 @@ body { overflow: hidden; min-height: 0; }
 .rc-name { margin: 0 0 0.3rem; font-size: 1rem; color: var(--neon); font-weight: 600; }
 .rc-meta { font-size: 0.72rem; color: var(--muted); margin-bottom: 0.6rem; }
 .rc-cols { display: block; font-family: var(--font-sans); font-size: 0.84rem; line-height: 1.6; color: var(--text-primary); }
-.rc-cols h4 { margin: 0.5rem 0 0.25rem; font-size: 0.6rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--green-dim); }
+.rc-cols h4, .rc-cols h5 { margin: 0.5rem 0 0.25rem; font-size: 0.6rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--green-dim); }
 .rc-cols ul, .rc-cols ol { margin: 0; padding-left: 1.3rem; }
 .rc-cols li { margin: 0.15rem 0; }
 .rc-cols li b { color: var(--neon); font-weight: 600; }
@@ -934,6 +934,7 @@ body { overflow: hidden; min-height: 0; }
 .rc-src a:hover { text-decoration: underline; }
 @media (min-width: 720px) {
     .rc-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 1.2rem; }
+    .rc-cols.rc-solo { display: block; }
 }
 .res-label { font-size: 0.6rem; letter-spacing: 0.12em; color: var(--muted); margin: 0.2rem 0 0.6rem; }
 

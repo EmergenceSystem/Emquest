@@ -4,7 +4,8 @@
 
 %% Marmiton/750g-like mock. Every request bumps env `emquest:mock_recipe_hits'.
 %% With env `emquest:mock_recipe_slow' = true it sleeps 6 s before answering.
-%% Marmiton lists "Tarte au citron" before "Tarte aux fraises".
+%% Marmiton lists "Tarte au citron" before "Tarte aux fraises"; the wikiHow
+%% search lists "formater un PC" before "assembler un ordinateur".
 init(Req0, State) ->
     N = application:get_env(emquest, mock_recipe_hits, 0),
     application:set_env(emquest, mock_recipe_hits, N + 1),
@@ -27,6 +28,13 @@ page(<<"/recherche/">>) ->
 page(<<"/recettes/recette_tarte-au-citron_1.aspx">>) -> recipe(<<"Tarte au citron">>);
 page(<<"/recettes/recette_tarte-aux-fraises_2.aspx">>) -> recipe(<<"Tarte aux fraises">>);
 page(<<"/tarte-aux-fraises-r9.htm">>) -> recipe(<<"Tarte aux fraises 750g">>);
+page(<<"/wikiHowTo">>) ->
+    <<"<html><body>"
+      "<a href=\"http://localhost:19632/formater-un-PC\">Formater</a>"
+      "<a href=\"http://localhost:19632/assembler-un-ordinateur\">Assembler</a>"
+      "</body></html>">>;
+page(<<"/formater-un-PC">>) -> howto(<<"Comment formater un PC">>);
+page(<<"/assembler-un-ordinateur">>) -> howto(<<"Comment assembler un ordinateur (avec images) - wikiHow">>);
 page(_) -> <<"<html></html>">>.
 
 recipe(Name) ->
@@ -38,5 +46,17 @@ recipe(Name) ->
         <<"recipeInstructions">> => [#{<<"@type">> => <<"HowToStep">>,
                                        <<"text">> => <<"Garnir la pate de fraises.">>}],
         <<"totalTime">> => <<"PT1H20M">>})),
+    <<"<html><head><script type=\"application/ld+json\">", Json/binary,
+      "</script></head><body></body></html>">>.
+
+howto(Name) ->
+    Json = iolist_to_binary(json:encode(#{
+        <<"@context">> => <<"https://schema.org">>,
+        <<"@type">> => <<"HowTo">>,
+        <<"name">> => Name,
+        <<"totalTime">> => <<"PT2H">>,
+        <<"tool">> => [#{<<"@type">> => <<"HowToTool">>, <<"name">> => <<"Tournevis">>}],
+        <<"step">> => [#{<<"@type">> => <<"HowToStep">>, <<"text">> => <<"Ouvrir le boitier.">>},
+                       #{<<"@type">> => <<"HowToStep">>, <<"text">> => <<"Poser la carte mere.">>}]})),
     <<"<html><head><script type=\"application/ld+json\">", Json/binary,
       "</script></head><body></body></html>">>.

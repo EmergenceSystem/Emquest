@@ -333,8 +333,8 @@ start_wiki(Query) ->
                  + emconf:get_int("evidence", "wiki_timeout_ms", 3000)}
     end.
 
-%% @private Start the recipe card search (`disabled' when the query is not a
-%% recipe question or the guide is off); returns the handle and the deadline
+%% @private Start the card search (`disabled' when the query is neither a
+%% recipe nor a tutorial question or the guide is off); returns the handle and the deadline
 %% the card is awaited until (the same one the worker works to).
 start_guide(Query) ->
     Deadline = erlang:monotonic_time(millisecond)
@@ -346,9 +346,9 @@ start_guide(Query) ->
         none -> {emquest_guide:start(Query), Deadline}
     end.
 
-%% Whether the recipe card applies to Query at all (no cache access otherwise).
+%% Whether a guide card applies to Query at all (no cache access otherwise).
 guide_applies(Query) ->
-    emquest_guide:is_recipe(Query) andalso emconf:get_bool("guide", "enabled", true).
+    emquest_guide:kind(Query) =/= none andalso emconf:get_bool("guide", "enabled", true).
 
 card_cached(Query) ->
     case (catch em_cache:get_from_cache(<<"card:", Query/binary>>)) of
