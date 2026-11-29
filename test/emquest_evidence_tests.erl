@@ -94,6 +94,32 @@ encoder_pool_capped_and_vectors_rank_test() ->
     receive {encoded, N} -> ?assert(N =< 41) after 0 -> ?assert(false) end,
     ?assertMatch(#{url := <<"https://s30.org">>}, First).
 
+encoder_receives_unmatched_wiki_sentences_test() ->
+    %% item and Wikipedia positions overlap (0..): wiki sentences sharing no
+    %% word with the query must still reach the encoder
+    Items = cands([{<<"https://a.org">>, <<"Vegas">>, <<"Le Grand Prix de Las Vegas se court sur le Strip depuis 2023.">>}]),
+    Wiki = [#{text => <<"Cette ville du Nevada accueille ", (integer_to_binary(I))/binary, " millions de touristes.">>,
+              title => <<"Ville">>, url => <<"https://fr.wikipedia.org/wiki/Ville">>,
+              source => <<"wikipedia">>, title_only => false, pos => I}
+            || I <- lists:seq(0, 4)],
+    Me = self(),
+    %% query on axis 0; each candidate 0.5 on axis 0 and 0.866 on its own axis
+    Enc = fun(Ts) ->
+              Me ! {encoded, Ts},
+              N = length(Ts),
+              Vec = fun(0) -> [1.0 | lists:duplicate(N - 1, 0.0)];
+                       (K) -> [0.5 | [case J of K -> 0.866; _ -> 0.0 end || J <- lists:seq(1, N - 1)]]
+                    end,
+              {ok, [Vec(K) || K <- lists:seq(0, N - 1)]}
+          end,
+    Out = emquest_evidence:select(<<"grand prix las vegas">>, Items ++ Wiki,
+                                  #{budget => 450, per_page => 10, mode => {encoder, Enc}}),
+    receive {encoded, Texts} ->
+        %% query + 1 lexical item + 5 wiki sentences
+        ?assertEqual(7, length(Texts))
+    after 0 -> ?assert(false) end,
+    ?assertEqual(5, length([1 || #{source := <<"wikipedia">>} <- Out])).
+
 null_and_empty_media_type_are_text_test() ->
     Items = [#{<<"label">> => <<"A title">>, <<"url">> => <<"https://a.org/1">>, <<"media_type">> => null},
              #{<<"label">> => <<"B title">>, <<"url">> => <<"https://b.org/1">>, <<"media_type">> => <<>>}],

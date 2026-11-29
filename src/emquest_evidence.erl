@@ -218,8 +218,11 @@ lexical(QWords, Items) ->
 %% Encoder mode: the lexical top ?MAX_ENCODED (Wikipedia candidates
 %% compete with their lexical score, 0 when none) scored by cosine to the query, those under ?MIN_SIM dropped.
 encoded(Query, Lexical, Items, Encode) ->
-    Wiki = [I#{score => 0.0} || I = #{cand := #{source := ?WIKI, pos := P}} <- Items,
-                                not lists:any(fun(#{cand := #{pos := Q}}) -> Q =:= P end, Lexical)],
+    %% a candidate is identified by {url, pos}: pos alone collides between
+    %% item candidates and Wikipedia sentences
+    Scored = sets:from_list([{U, P} || #{cand := #{url := U, pos := P}} <- Lexical]),
+    Wiki = [I#{score => 0.0} || I = #{cand := #{source := ?WIKI, url := U, pos := P}} <- Items,
+                                not sets:is_element({U, P}, Scored)],
     Pool = lists:sublist(sort(Lexical ++ Wiki), ?MAX_ENCODED),
     case Pool of
         [] -> {ok, []};
@@ -322,7 +325,7 @@ number(Cands) ->
 
 %% @doc Evidence entries for Query: the result Items' sentences plus the
 %% Wikipedia candidates awaited until Deadline. `[]' when disabled.
--spec build(binary(), [map()], emquest_wiki:handle() | disabled, integer()) -> [entry()].
+-spec build(binary(), [map()], emquest_wiki:handle() | disabled | {done, [cand()]}, integer()) -> [entry()].
 build(Query, Items, WikiRef, Deadline) ->
     case emconf:get_bool("evidence", "enabled", true) of
         false -> [];
