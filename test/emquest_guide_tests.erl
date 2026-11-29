@@ -687,3 +687,47 @@ relevant_howto_qualifier_test() ->
     ?assert(emquest_guide:relevant(H(<<"Comment monter un PC portable">>),
                                    emquest_guide:topic(<<"comment monter un PC portable">>))).
 
+%% --- fix round 2 -------------------------------------------------------------
+
+%% Marmiton wins fast; 750g's site process traps exits (as a fetch may) and its
+%% page fetchers block forever. Once find/2 has returned, or await/2 has killed
+%% the worker, none of them lives on.
+stuck_site_fetch() ->
+    Self = self(),
+    fun(<<"https://www.marmiton.org/recettes/recherche.aspx?aqt=", _/binary>>) ->
+            {ok, marmiton_links([<<"tarte-aux-fraises_1">>])};
+       (<<"https://www.marmiton.org/recettes/recette_", _/binary>>) ->
+            {ok, recipe_page(<<"Tarte aux fraises">>)};
+       (<<"https://www.750g.com/recherche/?q=", _/binary>>) ->
+            process_flag(trap_exit, true),
+            Self ! {fetcher, self()},
+            {ok, g750_links([<<"tarte-aux-fraises-r1">>, <<"tarte-aux-fraises-r2">>])};
+       (<<"https://www.750g.com/", _/binary>>) ->
+            Self ! {fetcher, self()},
+            receive never -> ok end
+    end.
+
+all_dead_soon(Pids) ->
+    ?assert(length(Pids) >= 3),
+    timer:sleep(200),
+    ?assertEqual([], [P || P <- Pids, is_process_alive(P)]).
+
+losing_site_dies_after_find_test() ->
+    {ok, _} = emquest_guide:find(<<"recette tarte aux fraises">>,
+                                 #{fetch => stuck_site_fetch(), deadline => now_ms() + 5000}),
+    timer:sleep(50),
+    all_dead_soon(collect_fetchers([])).
+
+losing_site_dies_after_await_test() ->
+    Deadline = now_ms() + 5000,
+    Fetch = stuck_site_fetch(),
+    H = emquest_guide:start_with(fun() ->
+                                     {ok, C} = emquest_guide:find(<<"recette tarte aux fraises">>,
+                                                                  #{fetch => Fetch,
+                                                                    deadline => Deadline}),
+                                     timer:sleep(5000), {ok, C}
+                                 end),
+    timer:sleep(300),
+    ?assertEqual(none, emquest_guide:await(H, now_ms() + 100)),
+    all_dead_soon(collect_fetchers([])).
+

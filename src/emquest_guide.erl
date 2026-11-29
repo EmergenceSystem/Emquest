@@ -243,12 +243,10 @@ first_card(Urls, Fetch, Kind, Topic, Stop) ->
     end.
 
 %% Fetchers are linked to their caller (they die with it); unlink first so
-%% stopping one does not take the caller down. `shutdown' rather than `kill':
-%% http_fetch/2 traps it to cancel its request (a process killed with a
-%% request in flight makes httpc_manager report an error).
+%% killing one does not take the caller down.
 kill_linked(P) ->
     unlink(P),
-    exit(P, shutdown).
+    exit(P, kill).
 
 %% Drop the answers that came after the winner, so nothing stays in the
 %% caller's mailbox.
@@ -484,13 +482,13 @@ origin(Key, Default) ->
 
 %% GET Url within Deadline: every hop (at most ?MAX_REDIRECTS redirects, by
 %% hand) must be allowed/1, HTML only, at most 2 MB. Runs in the caller's
-%% process, which traps exits to cancel its request when told to stop.
+%% process; its httpc messages die with it. `Connection: close' keeps a killed
+%% fetcher from leaving a queued request on a shared session (httpc_manager
+%% would crash retrying it).
 -spec http_fetch(binary(), integer()) -> {ok, binary()} | error.
 http_fetch(Url, Deadline) ->
-    process_flag(trap_exit, true),
     try fetch_follow(Url, ?MAX_REDIRECTS, Deadline)
-    catch exit:shutdown -> exit(shutdown);
-          _:_ -> error
+    catch _:_ -> error
     end.
 
 fetch_follow(Url, Left, Deadline) ->
@@ -542,11 +540,7 @@ stream_loop(Ref, Acc, Size, Deadline) ->
                 undefined -> error;
                 Loc -> {redirect, Loc}
             end;
-        {http, {Ref, _}} -> error;
-        %% told to stop (or the caller died): cancel the request, then go
-        {'EXIT', _, _} ->
-            _ = abort(Ref),
-            exit(shutdown)
+        {http, {Ref, _}} -> error
     after T ->
         abort(Ref)
     end.
