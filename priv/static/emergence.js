@@ -325,6 +325,9 @@ function renderSavedTurn(rec) {
         +   (rec.items && rec.items.length ? `<div class="res-label">RESULTS · ${rec.items.length}</div><ul class="items-list"></ul>` : '')
         + `</div>`;
     fluxInner().appendChild(el);
+    if (evidenceApi(rec.evidence)) {
+        setSynthText(el.querySelector('.synthesis'), el.querySelector('.syn-text'), rec.synthesis || '', rec.evidence);
+    }
     const list = el.querySelector('.items-list');
     if (list && rec.items) rec.items.forEach((item, i) => {
         const card = buildCard(item, 'saved-' + i, i);
@@ -504,6 +507,10 @@ function handleEvent(t, event) {
             break;
         }
 
+        case 'evidence':
+            t.evidence = Array.isArray(event.entries) ? event.entries : [];
+            break;
+
         case 'error':
             showTurnError(t, event.message);
             break;
@@ -527,6 +534,28 @@ function deterministicSynthesis(items) {
     return bits.join(' · ') + '.';
 }
 
+/* Server evidence helpers (exposed by slm.js; absent => plain-text floor). */
+function evidenceApi(evidence) {
+    const E = window.EmquestEvidence;
+    return (E && Array.isArray(evidence) && evidence.length) ? E : null;
+}
+
+/* Put `text` in the slot; with evidence, link [n] and list the sources. */
+function setSynthText(synthEl, textEl, text, evidence) {
+    const E = evidenceApi(evidence);
+    if (!E) { textEl.textContent = text; return; }
+    const r = E.refs(evidence);
+    textEl.innerHTML = E.linkify(escHtml(text), r);
+    let ol = synthEl.querySelector('.syn-refs');
+    if (!ol) { ol = document.createElement('ol'); ol.className = 'syn-refs'; textEl.after(ol); }
+    ol.innerHTML = r.map(x => {
+        const title = escHtml(x.title || x.url || ('#' + x.n));
+        return `<li value="${x.n}">` + (x.url
+            ? `<a class="syn-ref" href="${escAttr(x.url)}" target="_blank" rel="noopener noreferrer">${title}</a>`
+            : title) + `</li>`;
+    }).join('');
+}
+
 /* Fill the slot: deterministic floor first, then let the on-device SLM
  * (WebGPU only, opt-in) stream a real summary over it. */
 function renderSynthesis(t) {
@@ -538,8 +567,10 @@ function renderSynthesis(t) {
         t.synthTextEl.classList.remove('muted');
         return;
     }
-    const floor = deterministicSynthesis(items);
-    t.synthTextEl.textContent = floor;
+    const ev = evidenceApi(t.evidence) ? t.evidence : null;
+    const floor = ev ? window.EmquestEvidence.fallbackText(ev) : deterministicSynthesis(items);
+    if (ev) setSynthText(t.synthEl, t.synthTextEl, floor, ev);
+    else t.synthTextEl.textContent = floor;
     t.synthTextEl.classList.remove('muted');
     localSummarize(t, items, floor);
 }
@@ -550,7 +581,7 @@ async function localSummarize(t, items, floor) {
     const S = window.EmquestSLM;
     if (!S || t._answered || t._slmRan || !S.enabled()) return;
     /* Only summarise when there is text to summarise. */
-    if (S.isTextItem && !items.some(S.isTextItem)) return;
+    if (!evidenceApi(t.evidence) && S.isTextItem && !items.some(S.isTextItem)) return;
     try { if (!(await S.supported())) return; } catch (_) { return; }
     t._slmRan = true;
     const el = t.synthTextEl, badge = t.badgeEl;
@@ -558,7 +589,9 @@ async function localSummarize(t, items, floor) {
     setBadge(T('local · loading model…'), 'syn-badge-local');
     let started = false;
     try {
+        const ev = evidenceApi(t.evidence) ? t.evidence : null;
         const text = await S.summarize(t.query, items, {
+            evidence: ev || undefined,
             onProgress: (p) => { if (!started) setBadge(T('local · loading model') + ' ' + Math.round((p || 0) * 100) + '%', 'syn-badge-local'); },
             onToken: (d) => {
                 if (!started) { started = true; el.textContent = ''; setBadge(T('local · summarising…'), 'syn-badge-local'); }
@@ -566,11 +599,11 @@ async function localSummarize(t, items, floor) {
                 if (nearBottom(fluxEl())) scrollFluxToBottom();
             },
         });
-        if (text) { el.textContent = text; setBadge(T('local ai'), 'syn-badge-local'); persistSynthesis(t, text); }
-        else { el.textContent = floor; setBadge(T('llm offline'), 'syn-badge-off'); }
+        if (text) { setSynthText(t.synthEl, el, text, ev); setBadge(T('local ai'), 'syn-badge-local'); persistSynthesis(t, text); }
+        else { setSynthText(t.synthEl, el, floor, ev); setBadge(T('llm offline'), 'syn-badge-off'); }
     } catch (e) {
         console.warn('[emquest] slm', e);
-        el.textContent = floor;
+        setSynthText(t.synthEl, el, floor, evidenceApi(t.evidence) ? t.evidence : null);
         setBadge(T('llm offline'), 'syn-badge-off');
     }
 }
@@ -586,6 +619,7 @@ async function persistTurn(t) {
         const items = ordered.map(sid => { const it = t.items.get(sid); return it ? stripItem(it, t.scores[String(sid)]) : null; }).filter(Boolean);
         const seq = conv.seq || 0;
         const rec = { convId: currentConvId, seq, query: t.query, ts: Date.now(), synthesis: t.synthTextEl ? t.synthTextEl.textContent : '', items };
+        if (Array.isArray(t.evidence) && t.evidence.length) rec.evidence = t.evidence;
         const bytes = byteLen(rec);
         await cPut('turns', rec);
         t._savedKey = [currentConvId, seq];   /* so the SLM can patch it later */

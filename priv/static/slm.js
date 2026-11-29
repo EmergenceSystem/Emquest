@@ -11,8 +11,12 @@
  *   EmquestSLM.supported()  -> Promise<bool>   WebGPU + adapter present
  *   EmquestSLM.enabled()    -> bool            user opted in (persisted)
  *   EmquestSLM.setEnabled(v)
- *   EmquestSLM.summarize(query, items, { onProgress, onToken }) -> Promise<string>
+ *   EmquestSLM.summarize(query, items, { onProgress, onToken, evidence }) -> Promise<string>
+ *   EmquestEvidence = { fallbackText, refs, linkify }  (server evidence helpers)
  */
+
+import { buildMessages as buildEvidenceMessages, ground, fallbackText, refs, linkify }
+    from '/static/evidence_core.mjs?v=1';
 
 const MODEL   = 'Qwen2.5-0.5B-Instruct-q4f16_1-MLC';  /* ~350 MB, cached after first load */
 const PREF_KEY = 'emquest.slm.enabled';
@@ -97,16 +101,17 @@ async function summarize(query, items, handlers) {
     handlers = handlers || {};
     if (!enabled()) throw new Error('slm disabled');
     if (!(await supported())) throw new Error('webgpu unsupported');
-    if (!items || !items.length) throw new Error('no items');
+    const evidence = Array.isArray(handlers.evidence) ? handlers.evidence : [];
+    if (!evidence.length && (!items || !items.length)) throw new Error('no items');
 
     /* Text results first; fall back to whatever exists if none are text. */
-    const textItems = items.filter(isTextItem);
-    const feed = textItems.length ? textItems : items;
+    const textItems = (items || []).filter(isTextItem);
+    const feed = textItems.length ? textItems : (items || []);
 
     const engine = await ensureEngine(handlers.onProgress);
     const lang = (window.EmquestI18n && window.EmquestI18n.current && window.EmquestI18n.current()) || 'en';
     const stream = await engine.chat.completions.create({
-        messages: buildMessages(query, feed, lang),
+        messages: evidence.length ? buildEvidenceMessages(query, evidence, lang) : buildMessages(query, feed, lang),
         stream: true, temperature: 0.2, max_tokens: MAX_TOKENS,
     });
 
@@ -117,7 +122,9 @@ async function summarize(query, items, handlers) {
             ? (chunk.choices[0].delta.content || '') : '';
         if (d) { out += d; if (handlers.onToken) handlers.onToken(d); }
     }
-    return out.trim();
+    out = out.trim();
+    /* Evidence mode: keep only sentences grounded in the evidence ('' = none). */
+    return evidence.length ? ground(out, evidence, lang) : out;
 }
 
 /* Translate an array of UI strings into `lang`, preserving order/count and
@@ -164,6 +171,7 @@ async function translate(texts, lang, handlers) {
     return out;
 }
 
+window.EmquestEvidence = { fallbackText, refs, linkify };
 window.EmquestSLM = { supported, enabled, setEnabled, summarize, translate, preload, isTextItem, MODEL };
 
 /* Preload the model as early as possible so the first translate/summarise is

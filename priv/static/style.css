@@ -910,6 +910,10 @@ body { overflow: hidden; min-height: 0; }
 .syn-badge-local { font-size: 0.55rem; color: var(--neon); border: 1px solid rgba(0,255,160,0.35); background: rgba(0,255,160,0.08); border-radius: 3px; padding: 0.05rem 0.35rem; letter-spacing: 0.06em; }
 .syn-text { font-family: var(--font-sans); font-size: 0.86rem; line-height: 1.65; color: var(--text-primary); white-space: pre-wrap; }
 .syn-text.muted { color: var(--muted); }
+.syn-refs { margin: 0.5rem 0 0; padding-left: 1.4rem; font-size: 0.72rem; line-height: 1.5; color: var(--muted); }
+.syn-refs li { margin: 0.1rem 0; }
+.syn-ref { color: var(--text-url); }
+.syn-ref:hover { text-decoration: underline; }
 .syn-text b { color: var(--neon); font-weight: 600; }
 .res-label { font-size: 0.6rem; letter-spacing: 0.12em; color: var(--muted); margin: 0.2rem 0 0.6rem; }
 
