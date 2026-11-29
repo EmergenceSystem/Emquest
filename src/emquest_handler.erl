@@ -12,6 +12,8 @@
 %%% {"type": "status",  "message": "..."}
 %%% {"type": "item",    "item": {...}, "sid": N}
 %%% {"type": "reorder", "sids": [N,...], "scores": {"N": 0-3, ...}}
+%%% {"type": "evidence", "entries": [{"n","text","url","title","source"},...]}
+%%%                       (after the final reorder, before the stream closes)
 %%% {"type": "error",   "message": "..."}
 %%% '''
 %%%
@@ -303,18 +305,23 @@ handle_query(RawBody, Req0) ->
 %% @end
 -spec run_pipeline(binary(), cowboy_req:req()) -> ok.
 run_pipeline(Query, Req) ->
+    %% Wikipedia fetch runs in the background from the very start.
+    Wiki = emquest_wiki:start(Query),
+    Deadline = erlang:monotonic_time(millisecond)
+                   + emconf:get_int("evidence", "wiki_timeout_ms", 3000),
     case (catch em_cache:get_from_cache(Query)) of
         {ok, Cached} when is_list(Cached), Cached =/= [] ->
             logger:notice("[emquest] cache hit: ~ts (~p items)",
                           [Query, length(Cached)]),
             sse(Req, status, <<"Cached results">>),
             replay_cached(Cached, Req),
+            send_evidence(Query, Cached, Wiki, Deadline, Req),
             cowboy_req:stream_body(<<>>, fin, Req);
         _ ->
-            run_pipeline_full(Query, Req)
+            run_pipeline_full(Query, Req, Wiki, Deadline)
     end.
 
-run_pipeline_full(Query, Req) ->
+run_pipeline_full(Query, Req, Wiki, Deadline) ->
     logger:notice("[emquest] query: ~ts", [Query]),
 
     %% Step 1 — expand query into sub-queries (HF topics ->
@@ -414,8 +421,32 @@ run_pipeline_full(Query, Req) ->
     FinalSids2 = apply_mmr(FinalSids, maps:get(embeddings, CtxRerank, #{})),
     sse_reorder(Req, FinalSids2, FinalScores),
     maybe_cache(Query, FinalSids2, ItemsBySid),
+    send_evidence(Query,
+                  [maps:get(Sid, ItemsBySid) || Sid <- FinalSids2, is_map_key(Sid, ItemsBySid)],
+                  Wiki, Deadline, Req),
 
     cowboy_req:stream_body(<<>>, fin, Req).
+
+%% @private
+%% @doc Send the `evidence' event: cached entries when present, else built
+%% from Items + Wikipedia (and cached when non-empty). Never raises.
+send_evidence(Query, Items, Wiki, Deadline, Req) ->
+    Entries = try evidence_entries(Query, Items, Wiki, Deadline)
+              catch _:_ -> []
+              end,
+    sse_evidence(Req, Entries).
+
+evidence_entries(Query, Items, Wiki, Deadline) ->
+    Key = <<"evidence:", Query/binary>>,
+    case (catch em_cache:get_from_cache(Key)) of
+        {ok, Cached} when is_list(Cached), Cached =/= [] ->
+            Cached;
+        _ ->
+            Json = emquest_evidence:to_json(
+                       emquest_evidence:build(Query, Items, Wiki, Deadline)),
+            Json =/= [] andalso (catch em_cache:put_in_cache(Key, Json, 600)),
+            Json
+    end.
 
 %% @private Diversify the head that has embeddings (MMR); append the rest.
 apply_mmr(Sids, Emb) when map_size(Emb) > 0, is_list(Sids) ->
@@ -1300,6 +1331,18 @@ sse_item(Req, Sid, Item) ->
         <<"item">> => Item
     })),
     cowboy_req:stream_body(<<"data: ", Payload/binary, "\n\n">>, nofin, Req).
+
+%% @private
+%% @doc Send an `evidence' SSE event (entries already JSON-ready).
+-spec sse_evidence(cowboy_req:req(), [map()]) -> ok.
+sse_evidence(Req, Entries) ->
+    Payload = iolist_to_binary(json:encode(#{
+        <<"type">>    => <<"evidence">>,
+        <<"entries">> => Entries
+    })),
+    cowboy_req:stream_body(<<"data: ", Payload/binary, "
+
+">>, nofin, Req).
 
 %% @private
 %% @doc Send a `reorder' SSE event with the final ranked sid list and scores.

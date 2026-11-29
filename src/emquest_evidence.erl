@@ -12,7 +12,7 @@
 -module(emquest_evidence).
 
 -export([words/1, sentences/1, candidates_from_items/1,
-         select/3, to_json/1]).
+         select/3, to_json/1, build/4, opts/0]).
 
 -export_type([cand/0, entry/0]).
 
@@ -319,6 +319,23 @@ number(Cands) ->
                            {#{n => maps:get(U, Ranks1), text => T, url => U, title => Ti, source => S}, Ranks1}
                        end, #{}, Cands),
     Entries.
+
+%% @doc Evidence entries for Query: the result Items' sentences plus the
+%% Wikipedia candidates awaited until Deadline. `[]' when disabled.
+-spec build(binary(), [map()], emquest_wiki:handle() | disabled, integer()) -> [entry()].
+build(Query, Items, WikiRef, Deadline) ->
+    case emconf:get_bool("evidence", "enabled", true) of
+        false -> [];
+        true ->
+            Cands = candidates_from_items(Items) ++ emquest_wiki:await(WikiRef, Deadline),
+            select(Query, Cands, (opts())#{mode => lexical})
+    end.
+
+%% @doc Selection options from `[evidence]'.
+-spec opts() -> map().
+opts() ->
+    #{budget => emconf:get_int("evidence", "budget_tokens", 450),
+      per_page => emconf:get_int("evidence", "per_page", 3)}.
 
 %% @doc Entries with binary keys, ready for JSON encoding.
 -spec to_json([entry()]) -> [map()].
