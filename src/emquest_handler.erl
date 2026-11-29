@@ -341,12 +341,14 @@ start_guide(Query) ->
                    + emconf:get_int("guide", "timeout_ms", 8000),
     case card_cached(Query) of
         {ok, _} -> {disabled, Deadline};   %% send_card/3 replays it
+        miss -> {disabled, Deadline};      %% searched lately, found nothing
         none -> {emquest_guide:start(Query), Deadline}
     end.
 
 card_cached(Query) ->
     case (catch em_cache:get_from_cache(<<"card:", Query/binary>>)) of
         {ok, [Card]} when is_map(Card) -> {ok, Card};
+        {ok, [<<"none">>]} -> miss;
         _ -> none
     end.
 
@@ -479,6 +481,8 @@ send_card(Query, Guide0, Req) ->
         case card_cached(Query) of
             {ok, Card} ->
                 sse_card(Req, Card);
+            miss ->
+                ok;
             none ->
                 {Handle, Deadline} = case Guide0 of
                                          lazy -> start_guide(Query);
@@ -488,6 +492,9 @@ send_card(Query, Guide0, Req) ->
                     {ok, Card} ->
                         sse_card(Req, Card),
                         catch em_cache:put_in_cache(Key, [Card], 600);
+                    %% a miss is cached only when the guide really searched
+                    none when Handle =/= disabled ->
+                        catch em_cache:put_in_cache(Key, [<<"none">>], 600);
                     none -> ok
                 end
         end
@@ -1418,9 +1425,7 @@ sse_card(Req, Card) ->
         <<"type">> => <<"card">>,
         <<"card">> => Card
     })),
-    cowboy_req:stream_body(<<"data: ", Payload/binary, "
-
-">>, nofin, Req).
+    cowboy_req:stream_body(<<"data: ", Payload/binary, "\n\n">>, nofin, Req).
 
 %% @private
 %% @doc Send a `reorder' SSE event with the final ranked sid list and scores.

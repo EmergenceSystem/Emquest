@@ -3,13 +3,13 @@
 
 -export([all/0, init_per_suite/1, end_per_suite/1,
          init_per_testcase/2, end_per_testcase/2]).
--export([card_live/1, card_not_recipe/1, card_cached/1, card_slow/1]).
+-export([card_live/1, card_not_recipe/1, card_cached/1, card_slow/1, card_miss_cached/1]).
 
 -define(QPORT, 19631).
 -define(RPORT, 19632).
 -define(WPORT, 19633).
 
-all() -> [card_live, card_not_recipe, card_cached, card_slow].
+all() -> [card_live, card_not_recipe, card_cached, card_slow, card_miss_cached].
 
 init_per_suite(Config) ->
     application:ensure_all_started(cowboy),
@@ -133,4 +133,21 @@ timeout_ms = 1500
             H -> os:putenv("HOME", H)
         end,
         emconf:flush()
+    end.
+
+%% Nothing on the sites names the subject: the miss is remembered, so a repeat
+%% neither fetches nor waits for the guide.
+card_miss_cached(_Config) ->
+    case catch em_cache:put_in_cache(<<"probe">>, [1], 5) of
+        {'EXIT', _} -> {skip, no_cache};
+        _ ->
+            Q = fresh(<<"recette gratin dauphinois">>),
+            R1 = post(Q),
+            0 = count(R1, <<"\"type\":\"card\"">>),
+            H = hits(),
+            true = H > 0,
+            R2 = post(Q),
+            0 = count(R2, <<"\"type\":\"card\"">>),
+            H = hits(),
+            ok
     end.
