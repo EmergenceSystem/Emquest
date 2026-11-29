@@ -14,6 +14,9 @@ all() -> [evidence_after_reorder, evidence_on_slow_wiki, evidence_on_cached_repl
        cached_evidence_skips_wiki, empty_wiki_not_cached].
 
 init_per_suite(Config) ->
+    %% spec-sheet cards must not reach the real Wikipedia from tests (an empty base is never allowed: they fail at once)
+    application:set_env(emquest, facts_wiki_api_url, ""),
+    application:set_env(emquest, facts_wikidata_api_url, ""),
     application:ensure_all_started(cowboy),
     application:ensure_all_started(kvex),
     application:ensure_all_started(inets),

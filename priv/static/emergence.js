@@ -521,7 +521,7 @@ function handleEvent(t, event) {
             break;
 
         case 'card':
-            if (event.card && (event.card.kind === 'recipe' || event.card.kind === 'howto')) {
+            if (event.card && (event.card.kind === 'recipe' || event.card.kind === 'howto' || event.card.kind === 'facts')) {
                 t.card = event.card;
                 showCard(t.cardEl, t.card);
             }
@@ -598,7 +598,7 @@ function renderSynthesis(t) {
     t.synthTextEl.classList.remove('muted');
 }
 
-/* Fill the turn's guide-card slot (recipe or tutorial) (no-op when the helper or card is absent). */
+/* Fill the turn's guide-card slot (recipe, tutorial or spec sheet) (no-op when the helper or card is absent). */
 function showCard(slot, card) {
     const C = window.EmquestCard;
     if (!slot || !card || !C) return;

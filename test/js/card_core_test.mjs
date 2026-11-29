@@ -90,3 +90,68 @@ test('howto card escapes step titles, supplies and name', () => {
   assert.match(h, /&lt;img/);
   assert.match(h, /&quot;/);
 });
+
+// --- spec-sheet card ---------------------------------------------------------
+
+const FACTS = {
+  kind: 'facts', name: 'Ferrari F40', url: 'https://fr.wikipedia.org/wiki/Ferrari_F40',
+  sources: [{ n: 1, name: 'Wikipédia', url: 'https://fr.wikipedia.org/wiki/Ferrari_F40' },
+            { n: 2, name: 'Wikidata', url: 'https://www.wikidata.org/wiki/Q1' }],
+  sections: [
+    { rows: [{ label: 'Marque', values: [{ text: 'Ferrari', sources: [1, 2] }] }] },
+    { name: 'Dimensions', rows: [
+      { label: 'Longueur', values: [{ text: '4 430 mm', sources: [1] }, { text: '4 358 mm', sources: [2] }] },
+    ] },
+  ],
+};
+const trf = { 'spec sheet': 'fiche technique', sources: 'sources' };
+const TF = (k) => trf[k] || k;
+
+test('facts card renders label, name link, sections, rows, citations and sources', () => {
+  const h = cardHtml(FACTS, TF);
+  assert.match(h, /rc-label">FICHE TECHNIQUE</);
+  assert.match(h, /<h3 class="rc-name"><a href="https:\/\/fr\.wikipedia\.org\/wiki\/Ferrari_F40"[^>]*>Ferrari F40<\/a><\/h3>/);
+  assert.equal((h.match(/<table /g) || []).length, 2);
+  assert.match(h, /<caption>Dimensions<\/caption>/);
+  assert.equal((h.match(/<caption>/g) || []).length, 1);
+  assert.match(h, /<th scope="row">Marque<\/th><td>Ferrari<sup class="rc-cite"><a href="https:\/\/fr\.wikipedia\.org\/wiki\/Ferrari_F40"[^>]*>\[1\]<\/a><\/sup><sup class="rc-cite"><a href="https:\/\/www\.wikidata\.org\/wiki\/Q1"[^>]*>\[2\]<\/a><\/sup><\/td>/);
+  assert.match(h, /4 430 mm<sup[^>]*>.*?\[1\].*?<\/sup> · 4 358 mm<sup[^>]*>.*?\[2\].*?<\/sup>/);
+  assert.match(h, /rc-src">sources: 1\. <a [^>]*>Wikipédia<\/a> · 2\. <a [^>]*>Wikidata<\/a>/);
+});
+
+test('facts card escapes label, value, section name, title and source name', () => {
+  const x = '<script>alert(1)</script>"';
+  const h = cardHtml({
+    kind: 'facts', name: x, url: 'https://x.example/a',
+    sources: [{ n: 1, name: x, url: 'https://x.example/a' }],
+    sections: [{ name: x, rows: [{ label: x, values: [{ text: x, sources: [1] }] }] }],
+  }, TF);
+  assert.doesNotMatch(h, /<script/);
+  assert.match(h, /&lt;script&gt;/);
+  assert.match(h, /&quot;/);
+});
+
+test('facts card: non-http source urls give no link', () => {
+  const h = cardHtml({
+    ...FACTS, url: 'javascript:alert(1)',
+    sources: [{ n: 1, name: 'Wikipédia', url: 'javascript:alert(2)' }, { n: 2, name: 'Wikidata', url: 'data:text/html,x' }],
+  }, TF);
+  assert.doesNotMatch(h, /<a /);
+  assert.doesNotMatch(h, /javascript:|data:text/);
+  assert.match(h, /\[1\]/);
+});
+
+test('facts card with a citation of an unknown source stays a plain marker', () => {
+  const h = cardHtml({ ...FACTS, sources: [] }, TF);
+  assert.match(h, /Ferrari<sup class="rc-cite">\[1\]<\/sup>/);
+  assert.doesNotMatch(h, /<a href="https:\/\/www\.wikidata/);
+  assert.doesNotMatch(h, /rc-src/);
+});
+
+test('facts card with zero sections renders only the header', () => {
+  const h = cardHtml({ kind: 'facts', name: 'Vide', sections: [] }, TF);
+  assert.match(h, /Vide/);
+  assert.doesNotMatch(h, /<table|rc-src|undefined|null/);
+  assert.doesNotMatch(cardHtml({ kind: 'facts' }, TF), /undefined|null/);
+  assert.doesNotMatch(cardHtml({ kind: 'facts', name: 'X', sections: [null, { rows: null }, { rows: [{ label: 'a', values: null }] }] }, TF), /undefined|null/);
+});

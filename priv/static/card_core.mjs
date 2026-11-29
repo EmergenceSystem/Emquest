@@ -1,4 +1,4 @@
-// Pure helpers (no DOM) for the recipe and tutorial cards. All site text is escaped; the
+// Pure helpers (no DOM) for the recipe, tutorial and spec-sheet cards. All site text is escaped; the
 // source link is emitted only for http(s) URLs.
 
 export const escHtml = (s) =>
@@ -70,12 +70,48 @@ export function howtoHtml(card, T = (s) => s) {
     + sourceHtml(card, T);
 }
 
+const httpUrl = (u) => (typeof u === 'string' && /^https?:\/\//i.test(u) ? u : null);
+
+const link = (url, text) => {
+  const u = httpUrl(url);
+  return u ? `<a href="${escHtml(u)}" rel="noopener noreferrer" target="_blank">${text}</a>` : text;
+};
+
+// Spec-sheet card (Wikipedia infobox + Wikidata): one table per section, every value
+// followed by its citations [n] linking to the source, the sources listed at the bottom.
+export function factsHtml(card, T = (s) => s) {
+  if (!card) return '';
+  const sources = (Array.isArray(card.sources) ? card.sources : []).filter((s) => s && typeof s === 'object');
+  const urlOf = (n) => (sources.find((s) => s.n === n) || {}).url;
+  const cite = (n) => `<sup class="rc-cite">${link(urlOf(n), `[${escHtml(n)}]`)}</sup>`;
+  const value = (v) => {
+    const ns = Array.isArray(v && v.sources) ? v.sources : [];
+    return `${escHtml(v && v.text)}${ns.map(cite).join('')}`;
+  };
+  const row = (r) => {
+    const vs = Array.isArray(r && r.values) ? r.values : [];
+    return `<tr><th scope="row">${escHtml(r && r.label)}</th><td>${vs.map(value).join(' · ')}</td></tr>`;
+  };
+  const tables = (Array.isArray(card.sections) ? card.sections : []).map((s) => {
+    const rows = Array.isArray(s && s.rows) ? s.rows : [];
+    if (!rows.length) return '';
+    return `<table class="rc-facts">${s.name ? `<caption>${escHtml(s.name)}</caption>` : ''}`
+      + `<tbody>${rows.map(row).join('')}</tbody></table>`;
+  }).join('');
+  const srcs = sources.map((s) => `${escHtml(s.n)}. ${link(s.url, escHtml(s.name))}`).join(' · ');
+  return `<div class="rc-label">${escHtml(T('spec sheet')).toUpperCase()}</div>`
+    + `<h3 class="rc-name">${link(card.url, escHtml(card.name))}</h3>`
+    + tables
+    + (srcs ? `<div class="rc-src">${escHtml(T('sources'))}: ${srcs}</div>` : '');
+}
+
 // Dispatch on the card's kind (recipe by default).
 export function cardHtml(card, T = (s) => s) {
   if (!card) return '';
+  if (card.kind === 'facts') return factsHtml(card, T);
   return card.kind === 'howto' ? howtoHtml(card, T) : recipeHtml(card, T);
 }
 
 if (typeof window !== 'undefined') {
-  window.EmquestCard = { cardHtml, recipeHtml, howtoHtml, escHtml };
+  window.EmquestCard = { cardHtml, recipeHtml, howtoHtml, factsHtml, escHtml };
 }

@@ -33,22 +33,51 @@ kind_table_test() ->
               <<"monter une étagère étape par étape"/utf8>>,
               <<"et comment je peux réparer une fuite ?"/utf8>>]],
     [?assertEqual(none, emquest_guide:kind(Q))
-     || Q <- [<<"histoire de la tarte tatin">>, <<"comment fonctionne un moteur électrique ?"/utf8>>,
+     || Q <- [<<"comment fonctionne un moteur électrique ?"/utf8>>,
               <<"comment s'appelle le président du Brésil ?"/utf8>>,
               <<"comment est mort Napoléon ?"/utf8>>, <<"comment ça marche ?"/utf8>>,
-              <<"qui a écrit Le Petit Prince ?"/utf8>>, <<"la recetteuse du club">>,
-              <<"tour eiffel">>]],
-    ?assertEqual(disabled, emquest_guide:start(<<"tour eiffel">>)).
+              <<"pourquoi le ciel est bleu">>, <<"et la hauteur ?">>,
+              <<"est-ce que la tour Eiffel est ouverte le dimanche matin ?">>,
+              <<"quelle est la plus haute montagne de France métropolitaine ?"/utf8>>]],
+    [?assertEqual(facts, emquest_guide:kind(Q))
+     || Q <- [<<"f40">>, <<"fiche technique du rafale">>, <<"tour eiffel">>,
+              <<"c'est quoi la tour Eiffel ?">>, <<"viaduc de millau">>]],
+    ?assertEqual(recipe, emquest_guide:kind(<<"recette tarte">>)),
+    ?assertEqual(howto, emquest_guide:kind(<<"comment monter un pc">>)),
+    ?assertEqual(disabled, emquest_guide:start(<<"pourquoi le ciel est bleu">>)).
+
+%% `[guide] facts = off': a thing question gets no sheet.
+facts_switch_test() ->
+    Home = os:getenv("HOME"),
+    Dir = filename:join(os:getenv("TEMP", "/tmp"), "emquest_facts_switch_" ++ integer_to_list(erlang:unique_integer([positive]))),
+    os:putenv("HOME", Dir),
+    File = queen:conf_path(),
+    ok = filelib:ensure_dir(File),
+    ok = file:write_file(File, <<"[guide]
+facts = off
+">>),
+    emconf:flush(),
+    try
+        ?assertEqual(none, emquest_guide:kind(<<"f40">>)),
+        ?assertEqual(disabled, emquest_guide:start(<<"f40">>)),
+        ?assertEqual(recipe, emquest_guide:kind(<<"recette tarte">>))
+    after
+        case Home of
+            false -> os:unsetenv("HOME");
+            H -> os:putenv("HOME", H)
+        end,
+        emconf:flush()
+    end.
 
 not_recipe_test() ->
     ?assertEqual(false, emquest_guide:is_recipe(<<"tour eiffel">>)),
     ?assertEqual(false, emquest_guide:is_recipe(<<"comment fonctionne un moteur">>)),
-    ?assertEqual(disabled, emquest_guide:start(<<"tour eiffel">>)),
+    ?assertEqual(disabled, emquest_guide:start(<<"comment fonctionne un moteur">>)),
     ?assertEqual(none, emquest_guide:await(disabled, now_ms() + 1000)),
-    %% no fetch at all for a non-recipe question
+    %% no fetch at all for a question that is nothing to look up
     Self = self(),
     Fetch = fun(U) -> Self ! {fetched, U}, error end,
-    ?assertEqual(none, emquest_guide:find(<<"tour eiffel">>,
+    ?assertEqual(none, emquest_guide:find(<<"comment fonctionne un moteur">>,
                                           #{fetch => Fetch, deadline => now_ms() + 500})),
     receive {fetched, _} -> error(fetched) after 0 -> ok end.
 
@@ -533,6 +562,11 @@ allow_list_test() ->
     ?assertNot(emquest_guide:allowed(<<"http://fr.wikihow.com/assembler-un-ordinateur">>)),
     ?assertNot(emquest_guide:allowed(<<"https://fr.wikihow.com.evil.example/x">>)),
     ?assertNot(emquest_guide:allowed(<<"https://de.wikihow.com/x">>)),
+    ?assert(emquest_guide:allowed(<<"https://fr.wikipedia.org/w/api.php?action=query">>)),
+    ?assert(emquest_guide:allowed(<<"https://www.wikidata.org/w/api.php?action=wbgetentities">>)),
+    ?assertNot(emquest_guide:allowed(<<"https://en.wikipedia.org/w/api.php">>)),
+    ?assertNot(emquest_guide:allowed(<<"http://fr.wikipedia.org/w/api.php">>)),
+    ?assertNot(emquest_guide:allowed(<<"https://fr.wikipedia.org.evil.example/w/api.php">>)),
     ?assertNot(emquest_guide:allowed(<<"http://www.marmiton.org/recettes/recette_x_1.aspx">>)),
     ?assertNot(emquest_guide:allowed(<<"https://evil.example/recettes/recette_x_1.aspx">>)),
     ?assertNot(emquest_guide:allowed(<<"https://www.marmiton.org.evil.example/x">>)),

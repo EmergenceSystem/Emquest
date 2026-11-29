@@ -30,6 +30,8 @@ window.EmquestI18nDict = {
     "no summary": "aucun résumé",
     "recipe": "recette",
     "tutorial": "tuto",
+    "spec sheet": "fiche technique",
+    "sources": "sources",
     "supplies": "matériel",
     "tools": "outils",
     "ingredients": "ingrédients",

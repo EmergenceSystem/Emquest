@@ -22,6 +22,9 @@ all() -> [honest_query_succeeds,
           banned_signer_dropped].
 
 init_per_suite(Config) ->
+    %% spec-sheet cards must not reach the real Wikipedia from tests (an empty base is never allowed: they fail at once)
+    application:set_env(emquest, facts_wiki_api_url, ""),
+    application:set_env(emquest, facts_wikidata_api_url, ""),
     application:ensure_all_started(cowboy),
     application:ensure_all_started(inets),
     application:ensure_all_started(kvex),

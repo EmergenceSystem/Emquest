@@ -20,6 +20,10 @@
 %%% synonym, with those too ("monter pc" -> "assembler ordinateur"): wikiHow
 %%% titles its articles in its own words.
 %%%
+%%% A question naming a thing ("f40", "fiche technique du Rafale") gets a spec
+%%% sheet from Wikipedia and Wikidata instead (`emquest_facts'), through the
+%%% same worker, deadline and fetcher.
+%%%
 %%% Port of kobold's `kobold_guide'. The worker is
 %%% started with `start/1' and collected with `await/2', like
 %%% `emquest_wiki'.
@@ -28,7 +32,7 @@
 -module(emquest_guide).
 
 -export([start/1, await/2, find/2,
-         kind/1, is_recipe/1, is_howto/1, topic/1, synonym_topic/1, relevant/2,
+         kind/1, base_kind/1, is_recipe/1, is_howto/1, topic/1, synonym_topic/1, relevant/2,
          parse_marmiton/1, parse_750g/1, parse_wikihow/1, parse_recipe/2, parse_howto/2,
          duration/1, allowed/1, clean/1]).
 %% Test hook: run an arbitrary fun in the worker.
@@ -41,6 +45,8 @@
 -define(MARMITON_URL, "https://www.marmiton.org/recettes/recherche.aspx?aqt=").
 -define(G750_URL, "https://www.750g.com/recherche/?q=").
 -define(WIKIHOW_URL, "https://fr.wikihow.com/wikiHowTo?search=").
+-define(FACTS_WIKI_URL, "https://fr.wikipedia.org/w/api.php").
+-define(FACTS_WIKIDATA_URL, "https://www.wikidata.org/w/api.php").
 -define(USER_AGENT, "Emquest/1.0 (+https://emergence.roques.me)").
 %% Result pages tried at most, from each site's search.
 -define(SITE_PAGES, 3).
@@ -80,7 +86,7 @@
 %%--------------------------------------------------------------------
 
 %% @doc Start the search for Query; `disabled' when `[guide] enabled' is
-%% off or Query is neither a recipe nor a tutorial question (nothing is
+%% off or Query is no recipe, tutorial or thing question (nothing is
 %% fetched then).
 -spec start(binary()) -> handle() | disabled.
 start(Query) ->
@@ -127,12 +133,18 @@ await({Ref, Pid}, Deadline) ->
 %% Finding one
 %%--------------------------------------------------------------------
 
-%% @doc The card for a recipe or tutorial question, `none' otherwise. Fetch
+%% @doc The card for a recipe, tutorial or thing question, `none' otherwise. Fetch
 %% (Url -> {ok, Html} | error) is injected; Deadline is an absolute
 %% erlang:monotonic_time(millisecond) value.
 -spec find(binary(), #{fetch := fun((binary()) -> {ok, binary()} | error),
                        deadline := integer()}) -> {ok, card()} | none.
-find(Query, #{fetch := Fetch, deadline := Deadline}) ->
+find(Query, #{fetch := Fetch, deadline := Deadline} = Opts) ->
+    case kind(Query) of
+        facts -> emquest_facts:find(Query, Opts);
+        _ -> find_guide(Query, Fetch, Deadline)
+    end.
+
+find_guide(Query, Fetch, Deadline) ->
     case kinds(Query) of
         [] -> none;
         Kinds ->
@@ -159,6 +171,7 @@ find(Query, #{fetch := Fetch, deadline := Deadline}) ->
 kinds(Question) ->
     case kind(Question) of
         none -> [];
+        facts -> [];
         howto -> [howto];
         recipe ->
             case ambiguous(Question) of
@@ -268,9 +281,24 @@ pick([U | Rest], Tag, Stop) ->
 %% Which questions, which subject
 %%--------------------------------------------------------------------
 
-%% @doc recipe, howto, or none. A recipe question is never a tutorial one.
--spec kind(binary()) -> recipe | howto | none.
+%% @doc recipe, howto, facts (a question naming a thing, unless `[guide]
+%% facts' is off) or none. A recipe question is never a tutorial one, and
+%% neither is a facts one.
+-spec kind(binary()) -> recipe | howto | facts | none.
 kind(Question) ->
+    case base_kind(Question) of
+        none ->
+            case emconf:get_bool("guide", "facts", true) andalso emquest_facts:wanted(Question) of
+                true -> facts;
+                false -> none
+            end;
+        Kind -> Kind
+    end.
+
+%% @doc recipe, howto or none: the questions answered from recipe and
+%% tutorial sites.
+-spec base_kind(binary()) -> recipe | howto | none.
+base_kind(Question) ->
     case {is_recipe(Question), is_howto(Question)} of
         {true, _} -> recipe;
         {false, true} -> howto;
@@ -458,7 +486,8 @@ origins() ->
               _ -> []
           end
       end, [base(guide_marmiton_url, ?MARMITON_URL), base(guide_750g_url, ?G750_URL),
-            base(guide_wikihow_url, ?WIKIHOW_URL)]).
+            base(guide_wikihow_url, ?WIKIHOW_URL),
+            base(facts_wiki_api_url, ?FACTS_WIKI_URL), base(facts_wikidata_api_url, ?FACTS_WIKIDATA_URL)]).
 
 default_port(<<"https">>) -> 443;
 default_port(<<"http">>) -> 80;
@@ -481,7 +510,7 @@ origin(Key, Default) ->
     end.
 
 %% GET Url within Deadline: every hop (at most ?MAX_REDIRECTS redirects, by
-%% hand) must be allowed/1, HTML only, at most 2 MB. Runs in the caller's
+%% hand) must be allowed/1, HTML or JSON only, at most 2 MB. Runs in the caller's
 %% process; its httpc messages die with it. `Connection: close' keeps a killed
 %% fetcher from leaving a queued request on a shared session (httpc_manager
 %% would crash retrying it).
@@ -550,8 +579,9 @@ abort(Ref) ->
     error.
 
 acceptable_body(ContentType, Size) ->
-    CT = string:lowercase(unicode:characters_to_list(ContentType)),
-    lists:prefix("text/html", string:trim(CT)) andalso Size =< ?MAX_PAGE_BYTES.
+    CT = string:trim(string:lowercase(unicode:characters_to_list(ContentType))),
+    (lists:prefix("text/html", CT) orelse lists:prefix("application/json", CT))
+        andalso Size =< ?MAX_PAGE_BYTES.
 
 %% TLS: verify the peer against the system CA store and match the hostname.
 ssl_opts(Url) ->

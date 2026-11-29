@@ -4,13 +4,15 @@
 -export([all/0, init_per_suite/1, end_per_suite/1,
          init_per_testcase/2, end_per_testcase/2]).
 -export([card_live/1, card_not_recipe/1, card_cached/1, card_slow/1, card_miss_cached/1,
-         card_howto/1]).
+         card_howto/1, card_facts/1, card_facts_cached/1]).
 
 -define(QPORT, 19631).
 -define(RPORT, 19632).
 -define(WPORT, 19633).
+-define(FPORT, 19634).
 
-all() -> [card_live, card_not_recipe, card_cached, card_slow, card_miss_cached, card_howto].
+all() -> [card_live, card_not_recipe, card_cached, card_slow, card_miss_cached, card_howto,
+     card_facts, card_facts_cached].
 
 init_per_suite(Config) ->
     application:ensure_all_started(cowboy),
@@ -32,6 +34,12 @@ init_per_testcase(_Case, Config) ->
     {ok, _} = cowboy:start_clear(card_wiki_listener, [{port, ?WPORT}],
         #{env => #{dispatch => cowboy_router:compile(
             [{'_', [{"/w/api.php", mock_wiki_handler, #{}}]}])}}),
+    {ok, _} = cowboy:start_clear(card_facts_listener, [{port, ?FPORT}],
+        #{env => #{dispatch => cowboy_router:compile(
+            [{'_', [{'_', mock_facts_handler, #{}}]}])}}),
+    application:set_env(emquest, facts_wiki_api_url, "http://localhost:19634/w/api.php"),
+    application:set_env(emquest, facts_wikidata_api_url, "http://localhost:19634/wd/w/api.php"),
+    application:set_env(emquest, mock_facts_hits, 0),
     application:set_env(emquest, evidence_wiki_url, "http://localhost:19633/w/api.php"),
     application:set_env(emquest, guide_marmiton_url,
                         "http://localhost:19632/recettes/recherche.aspx?aqt="),
@@ -45,9 +53,11 @@ end_per_testcase(_Case, _Config) ->
     cowboy:stop_listener(card_query_listener),
     cowboy:stop_listener(card_recipe_listener),
     cowboy:stop_listener(card_wiki_listener),
+    cowboy:stop_listener(card_facts_listener),
     [application:unset_env(emquest, K)
      || K <- [evidence_wiki_url, guide_marmiton_url, guide_750g_url, guide_wikihow_url,
-              mock_recipe_hits, mock_recipe_slow, guide_timeout_ms]],
+              mock_recipe_hits, mock_recipe_slow, guide_timeout_ms,
+              facts_wiki_api_url, facts_wikidata_api_url, mock_facts_hits]],
     ok.
 
 %% Distinct queries share no cache entry; a card cached by an earlier run of
@@ -86,9 +96,9 @@ card_live(_Config) ->
 
 card_not_recipe(_Config) ->
     %% a card planted under a non-recipe query must never be read
-    catch em_cache:put_in_cache(<<"card:tour eiffel">>,
+    catch em_cache:put_in_cache(<<"card:pourquoi le ciel est bleu">>,
                                 [#{<<"kind">> => <<"recipe">>, <<"name">> => <<"Planted">>}], 60),
-    Resp = post(<<"tour eiffel">>),
+    Resp = post(<<"pourquoi le ciel est bleu">>),
     0 = count(Resp, <<"\"type\":\"card\"">>),
     nomatch = re:run(Resp, <<"Planted">>),
     0 = hits(),
@@ -170,3 +180,31 @@ card_howto(_Config) ->
     nomatch = re:run(Resp, <<"formater">>),
     true = hits() > 0,
     ok.
+
+%% A question naming a thing gets a spec sheet: the infobox of the article
+%% ([1]) merged with its Wikidata item ([2]); the height is in both.
+card_facts(_Config) ->
+    Resp = post(fresh(<<"tour eiffel">>)),
+    1 = count(Resp, <<"\"type\":\"card\"">>),
+    {match, _} = re:run(Resp, <<"\"kind\":\"facts\"">>),
+    {match, _} = re:run(Resp, <<"\"name\":\"Tour Eiffel\"">>),
+    {match, _} = re:run(Resp, <<"\\{(\"sources\":\\[1,2\\],\"text\":\"330 m\"|\"text\":\"330 m\",\"sources\":\\[1,2\\])\\}">>),
+    {match, _} = re:run(Resp, <<"\"name\":\"Wikidata\"">>),
+    {match, _} = re:run(Resp, <<"Gustave Eiffel">>),
+    true = application:get_env(emquest, mock_facts_hits, 0) >= 4,
+    ok.
+
+%% The sheet is cached: a repeat fetches nothing.
+card_facts_cached(_Config) ->
+    case catch em_cache:put_in_cache(<<"probe">>, [1], 5) of
+        {'EXIT', _} -> {skip, no_cache};
+        _ ->
+            Q = fresh(<<"eiffel tour">>),
+            R1 = post(Q),
+            1 = count(R1, <<"\"type\":\"card\"">>),
+            H = application:get_env(emquest, mock_facts_hits, 0),
+            R2 = post(Q),
+            1 = count(R2, <<"\"type\":\"card\"">>),
+            H = application:get_env(emquest, mock_facts_hits, 0),
+            ok
+    end.

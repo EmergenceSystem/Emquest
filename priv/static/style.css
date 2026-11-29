@@ -932,6 +932,14 @@ body { overflow: hidden; min-height: 0; }
 .rc-src { margin-top: 0.6rem; font-size: 0.7rem; color: var(--muted); }
 .rc-src a { color: var(--text-url); }
 .rc-src a:hover { text-decoration: underline; }
+.rc-name a { color: inherit; text-decoration: none; }
+.rc-name a:hover { text-decoration: underline; }
+.rc-facts { width: 100%; table-layout: fixed; border-collapse: collapse; margin: 0 0 0.6rem; font-family: var(--font-sans); font-size: 0.82rem; line-height: 1.5; color: var(--text-primary); }
+.rc-facts caption { text-align: left; margin: 0.5rem 0 0.25rem; font-size: 0.6rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--green-dim); }
+.rc-facts th, .rc-facts td { vertical-align: top; text-align: left; padding: 0.2rem 0.5rem 0.2rem 0; border-top: 1px solid rgba(255,255,255,0.06); overflow-wrap: anywhere; word-break: break-word; }
+.rc-facts th { width: 40%; font-weight: 600; color: var(--muted); }
+.rc-cite { font-size: 0.65em; margin-left: 0.15em; }
+.rc-cite a { color: var(--text-url); text-decoration: none; }
 @media (min-width: 720px) {
     .rc-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 1.2rem; }
     .rc-cols.rc-solo { display: block; }
