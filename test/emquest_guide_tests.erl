@@ -595,3 +595,95 @@ fetchers_die_with_worker_test() ->
 
 collect_fetchers(Acc) ->
     receive {fetcher, P} -> collect_fetchers([P | Acc]) after 0 -> Acc end.
+
+%% --- fix round 1 -------------------------------------------------------------
+
+%% "comment faire un X" without "recette": recipe sites and wikiHow are both
+%% searched; a relevant recipe wins, else the tutorial.
+find_ambiguous_howto_test() ->
+    Fetch = fun(<<"https://www.marmiton.org/recettes/recherche.aspx?aqt=", _/binary>>) ->
+                    {ok, marmiton_links([<<"noeud-de-boeuf_1">>])};
+               (<<"https://www.750g.com/recherche/?q=", _/binary>>) -> {ok, <<>>};
+               (<<"https://www.marmiton.org/recettes/recette_noeud-de-boeuf_1.aspx">>) ->
+                    {ok, recipe_page(<<"Noeud de boeuf">>)};
+               (<<"https://fr.wikihow.com/wikiHowTo?search=", _/binary>>) ->
+                    {ok, <<"<a href=\"https://fr.wikihow.com/nouer-une-cravate\">a</a>"
+                           "<a href=\"https://fr.wikihow.com/faire-un-noeud-de-cravate\">b</a>">>};
+               (<<"https://fr.wikihow.com/faire-un-noeud-de-cravate">>) ->
+                    {ok, howto_page(<<"Comment faire un noeud de cravate">>)};
+               (_) -> error
+            end,
+    {ok, G} = emquest_guide:find(<<"comment faire un noeud de cravate">>,
+                                 #{fetch => Fetch, deadline => now_ms() + 2000}),
+    ?assertEqual(<<"howto">>, maps:get(<<"kind">>, G)),
+    ?assertEqual(<<"Comment faire un noeud de cravate">>, maps:get(<<"name">>, G)).
+
+find_ambiguous_recipe_test() ->
+    Fetch = fun(<<"https://www.marmiton.org/recettes/recherche.aspx?aqt=", _/binary>>) ->
+                    {ok, marmiton_links([<<"crepes_1">>])};
+               (<<"https://www.750g.com/recherche/?q=", _/binary>>) -> {ok, <<>>};
+               (<<"https://www.marmiton.org/recettes/recette_crepes_1.aspx">>) ->
+                    timer:sleep(40), {ok, recipe_page(<<"Crêpes"/utf8>>)};
+               (<<"https://fr.wikihow.com/wikiHowTo?search=", _/binary>>) ->
+                    {ok, <<"<a href=\"https://fr.wikihow.com/faire-des-crepes\">b</a>">>};
+               (<<"https://fr.wikihow.com/faire-des-crepes">>) ->
+                    {ok, howto_page(<<"Comment faire des crêpes"/utf8>>)};
+               (_) -> error
+            end,
+    {ok, G} = emquest_guide:find(<<"comment faire des crêpes"/utf8>>,
+                                 #{fetch => Fetch, deadline => now_ms() + 2000}),
+    ?assertEqual(<<"recipe">>, maps:get(<<"kind">>, G)).
+
+%% "recette" and "tuto" questions keep to their own sources.
+find_unambiguous_test() ->
+    Self = self(),
+    Fetch = fun(U) -> Self ! {fetched, U}, error end,
+    emquest_guide:find(<<"recette noeud de cravate">>, #{fetch => Fetch, deadline => now_ms() + 500}),
+    emquest_guide:find(<<"tuto noeud de cravate">>, #{fetch => Fetch, deadline => now_ms() + 500}),
+    Urls = collect_urls([]),
+    ?assertEqual(2, length([U || <<"https://www.marmiton.org/", _/binary>> = U <- Urls])
+                     + length([U || <<"https://www.750g.com/", _/binary>> = U <- Urls])),
+    ?assertEqual(2, length([U || <<"https://fr.wikihow.com/", _/binary>> = U <- Urls])).
+
+collect_urls(Acc) ->
+    receive {fetched, U} -> collect_urls([U | Acc]) after 100 -> Acc end.
+
+%% A trailing ": N étapes" / "en N étapes" is no part of a tutorial's name,
+%% nor is Marmiton's suffix, with French typography (no-break spaces).
+title_suffix_test() ->
+    Name = fun(Json) ->
+               {ok, #{<<"name">> := N}} =
+                   emquest_guide:parse_howto(page(<<"{\"@type\":\"HowTo\",\"name\":\"", Json/binary,
+                                                    "\",\"step\":[{\"text\":\"A.\"},{\"text\":\"B.\"}]}">>),
+                                             ?URL),
+               N
+           end,
+    ?assertEqual(<<"Comment installer Linux">>, Name(<<"Comment installer Linux: 13 étapes"/utf8>>)),
+    ?assertEqual(<<"Comment installer Linux">>, Name(<<"Comment installer Linux : 5 Etapes">>)),
+    ?assertEqual(<<"Comment installer Linux">>,
+                 Name(<<"Comment installer Linux\x{A0}: 13 étapes"/utf8>>)),
+    ?assertEqual(<<"Comment installer Linux">>,
+                 Name(<<"Comment installer Linux\x{202F}:\x{A0}13 étapes"/utf8>>)),
+    ?assertEqual(<<"Installer Linux">>, Name(<<"Installer Linux en 7 étapes"/utf8>>)),
+    ?assertEqual(<<"Comment installer Linux">>,
+                 Name(<<"Comment installer Linux (avec images)\x{A0}- wikiHow"/utf8>>)),
+    ?assertEqual(<<"4 manières de nouer une cravate"/utf8>>,
+                 Name(<<"4 manières de nouer une cravate"/utf8>>)),
+    {ok, #{<<"name">> := R}} =
+        emquest_guide:parse_recipe(recipe_page(<<"Tarte\x{A0}: la meilleure recette"/utf8>>), ?URL),
+    ?assertEqual(<<"Tarte">>, R),
+    {ok, #{<<"name">> := R2}} =
+        emquest_guide:parse_recipe(recipe_page(<<"Tarte\x{202F}: la meilleure recette"/utf8>>), ?URL),
+    ?assertEqual(<<"Tarte">>, R2).
+
+%% "portable" in the title when the question does not say it: another task.
+relevant_howto_qualifier_test() ->
+    H = fun(Name) -> #{<<"kind">> => <<"howto">>, <<"name">> => Name,
+                       <<"url">> => <<"https://x.fr/a">>} end,
+    Pc = emquest_guide:topic(<<"comment monter un PC">>),
+    ?assertNot(emquest_guide:relevant(H(<<"Comment monter votre propre ordinateur portable">>), Pc)),
+    ?assert(emquest_guide:relevant(H(<<"Comment assembler un ordinateur">>), Pc)),
+    ?assert(emquest_guide:relevant(H(<<"Comment monter votre propre ordinateur">>), Pc)),
+    ?assert(emquest_guide:relevant(H(<<"Comment monter un PC portable">>),
+                                   emquest_guide:topic(<<"comment monter un PC portable">>))).
+

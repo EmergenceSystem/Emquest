@@ -60,7 +60,10 @@
 -define(FILLER, [<<"votre">>, <<"vos">>, <<"mon">>, <<"mes">>, <<"ton">>, <<"tes">>, <<"notre">>,
                  <<"nos">>, <<"soi">>, <<"sans">>, <<"tout">>, <<"tous">>, <<"toute">>, <<"toutes">>,
                  <<"tres">>, <<"plus">>, <<"bien">>, <<"meilleur">>, <<"meilleure">>, <<"images">>,
-                 <<"photos">>, <<"wikihow">>]).
+                 <<"photos">>, <<"wikihow">>, <<"propre">>]).
+%% Title words that make another task when the question does not say them
+%% ("monter un PC" is not "monter votre ordinateur portable").
+-define(QUALIFIERS, [<<"portable">>, <<"virtuel">>, <<"virtuelle">>]).
 %% Two-letter words that name a subject ("monter un PC").
 -define(SHORT_SUBJECTS, [<<"pc">>, <<"tv">>]).
 %% Title words beyond the subject a tutorial may have.
@@ -130,24 +133,46 @@ await({Ref, Pid}, Deadline) ->
 -spec find(binary(), #{fetch := fun((binary()) -> {ok, binary()} | error),
                        deadline := integer()}) -> {ok, card()} | none.
 find(Query, #{fetch := Fetch, deadline := Deadline}) ->
-    case kind(Query) of
-        none -> none;
-        Kind ->
+    case kinds(Query) of
+        [] -> none;
+        Kinds ->
             Stop = Deadline - ?RESERVE,
             Topic = topic(Query),
-            Sites = searches(Kind, Query, Topic),
+            %% in order: a relevant recipe is preferred to a tutorial
+            Sites = [{Kind, Url, Parse} || Kind <- Kinds, {Url, Parse} <- searches(Kind, Query, Topic)],
             Self = self(),
             Tag = make_ref(),
             Pids = [spawn_link(fun() ->
                                    Self ! {Tag, I, site_card(Fetch, Kind, Url, Parse, Topic, Stop)}
                                end)
-                    || {I, {Url, Parse}} <- lists:enumerate(Sites)],
+                    || {I, {Kind, Url, Parse}} <- lists:enumerate(Sites)],
             try first_site(Tag, length(Sites), 1, Stop)
             after
                 [kill_linked(P) || P <- Pids],
                 flush(Tag)
             end
     end.
+
+%% The kinds of guide a question may be answered with, in order of
+%% preference. "comment faire un noeud de cravate" is a recipe question by
+%% form but may be a tutorial one: both are searched.
+kinds(Question) ->
+    case kind(Question) of
+        none -> [];
+        howto -> [howto];
+        recipe ->
+            case ambiguous(Question) of
+                true -> [recipe, howto];
+                false -> [recipe]
+            end
+    end.
+
+%% "comment faire un/une/des/... X" without the word "recette".
+ambiguous(Question) ->
+    N = norm(Question),
+    re:run(N, "\\brecettes?\\b", [unicode]) =:= nomatch
+        andalso re:run(N, "\\bcomment (?:on )?(?:fai[st]|faire) (?:un|une|des|du|de|le|la|les|l')",
+                       [unicode]) =/= nomatch.
 
 %% The searches of a kind, in result order: Marmiton then 750g for a recipe;
 %% wikiHow with the question's words then with their synonyms for a tutorial.
@@ -218,10 +243,12 @@ first_card(Urls, Fetch, Kind, Topic, Stop) ->
     end.
 
 %% Fetchers are linked to their caller (they die with it); unlink first so
-%% killing one does not take the caller down.
+%% stopping one does not take the caller down. `shutdown' rather than `kill':
+%% http_fetch/2 traps it to cancel its request (a process killed with a
+%% request in flight makes httpc_manager report an error).
 kill_linked(P) ->
     unlink(P),
-    exit(P, kill).
+    exit(P, shutdown).
 
 %% Drop the answers that came after the winner, so nothing stays in the
 %% caller's mailbox.
@@ -324,10 +351,16 @@ relevant(Card, Topic) ->
     Kind = card_kind(Card),
     Missing = length([S || S <- Stems, not lists:any(fun(W) -> matches(Kind, W, S) end, Words)]),
     (Missing =:= 0 orelse (length(Stems) >= 4 andalso Missing =< 1))
-        andalso (Kind =:= recipe orelse extra_words(Name, Stems) =< ?MAX_EXTRA).
+        andalso (Kind =:= recipe orelse (extra_words(Name, Stems) =< ?MAX_EXTRA
+                                         andalso not qualified(Name, Stems))).
 
 card_kind(#{<<"kind">> := <<"howto">>}) -> howto;
 card_kind(_) -> recipe.
+
+qualified(Name, Stems) ->
+    lists:any(fun(W) -> lists:member(norm(W), ?QUALIFIERS)
+                            andalso not lists:any(fun(S) -> matches(howto, norm(W), S) end, Stems)
+              end, terms(Name)).
 
 %% Words of a tutorial's title beyond the subject: "Comment monter un PC
 %% virtuel sur votre peripherique USB" is another task than "monter un PC".
@@ -451,11 +484,13 @@ origin(Key, Default) ->
 
 %% GET Url within Deadline: every hop (at most ?MAX_REDIRECTS redirects, by
 %% hand) must be allowed/1, HTML only, at most 2 MB. Runs in the caller's
-%% process; its httpc messages die with it.
+%% process, which traps exits to cancel its request when told to stop.
 -spec http_fetch(binary(), integer()) -> {ok, binary()} | error.
 http_fetch(Url, Deadline) ->
+    process_flag(trap_exit, true),
     try fetch_follow(Url, ?MAX_REDIRECTS, Deadline)
-    catch _:_ -> error
+    catch exit:shutdown -> exit(shutdown);
+          _:_ -> error
     end.
 
 fetch_follow(Url, Left, Deadline) ->
@@ -476,7 +511,7 @@ fetch_follow(Url, Left, Deadline) ->
 stream_get(Url, Deadline) ->
     T = emquest_wiki:remaining(Deadline, erlang:monotonic_time(millisecond)),
     L = unicode:characters_to_list(Url),
-    {ok, Ref} = httpc:request(get, {L, [{"user-agent", ?USER_AGENT}]},
+    {ok, Ref} = httpc:request(get, {L, [{"user-agent", ?USER_AGENT}, {"connection", "close"}]},
                               [{timeout, T}, {connect_timeout, T}, {autoredirect, false}]
                                   ++ ssl_opts(L),
                               [{sync, false}, {stream, self}, {body_format, binary}]),
@@ -507,7 +542,11 @@ stream_loop(Ref, Acc, Size, Deadline) ->
                 undefined -> error;
                 Loc -> {redirect, Loc}
             end;
-        {http, {Ref, _}} -> error
+        {http, {Ref, _}} -> error;
+        %% told to stop (or the caller died): cancel the request, then go
+        {'EXIT', _, _} ->
+            _ = abort(Ref),
+            exit(shutdown)
     after T ->
         abort(Ref)
     end.
@@ -672,14 +711,16 @@ title(N) ->
     strip_seo(clean(text(maps:get(<<"name">>, N, maps:get(<<"headline">>, N, <<>>))))).
 
 %% Marmiton titles end with " : la meilleure recette", wikiHow's with
-%% " (avec images) - wikiHow".
+%% " (avec images) - wikiHow", and often ": 13 etapes" / "en 7 etapes". French
+%% typography puts a no-break space (U+00A0, U+202F) before the colon.
 strip_seo(Name) ->
-    N1 = re:replace(Name, <<"\s*:\s*la meilleure recette\s*$"/utf8>>, <<>>,
-                    [caseless, unicode, {return, binary}]),
-    N2 = re:replace(N1, <<"\s*[-|\x{2013}]\s*wikiHow\s*$"/utf8>>, <<>>,
-                    [caseless, unicode, {return, binary}]),
-    string:trim(re:replace(N2, <<"\s*\\(avec images\\)\s*$"/utf8>>, <<>>,
-                           [caseless, unicode, {return, binary}])).
+    Sp = "[ \\t\\x{A0}\\x{202F}]*",
+    Strip = fun(N, Re) -> re:replace(N, Re, <<>>, [caseless, unicode, {return, binary}]) end,
+    N1 = Strip(Name, Sp ++ ":" ++ Sp ++ "la meilleure recette" ++ Sp ++ "$"),
+    N2 = Strip(N1, Sp ++ "[-|\\x{2013}]" ++ Sp ++ "wikiHow" ++ Sp ++ "$"),
+    N3 = Strip(N2, Sp ++ "\\(avec images\\)" ++ Sp ++ "$"),
+    N4 = Strip(N3, Sp ++ "(?::|\\ben\\b)" ++ Sp ++ "[0-9]+" ++ Sp ++ "[eé]tapes?" ++ Sp ++ "$"),
+    string:trim(N4).
 
 %% Ingredients: strings or objects with a name.
 names(X) ->
