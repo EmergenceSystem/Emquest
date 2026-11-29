@@ -339,11 +339,16 @@ start_wiki(Query) ->
 start_guide(Query) ->
     Deadline = erlang:monotonic_time(millisecond)
                    + emconf:get_int("guide", "timeout_ms", 8000),
-    case card_cached(Query) of
+    case guide_applies(Query) andalso card_cached(Query) of
+        false -> {disabled, Deadline};
         {ok, _} -> {disabled, Deadline};   %% send_card/3 replays it
         miss -> {disabled, Deadline};      %% searched lately, found nothing
         none -> {emquest_guide:start(Query), Deadline}
     end.
+
+%% Whether the recipe card applies to Query at all (no cache access otherwise).
+guide_applies(Query) ->
+    emquest_guide:is_recipe(Query) andalso emconf:get_bool("guide", "enabled", true).
 
 card_cached(Query) ->
     case (catch em_cache:get_from_cache(<<"card:", Query/binary>>)) of
@@ -478,7 +483,9 @@ send_evidence(Query, Items, Wiki, Req) ->
 send_card(Query, Guide0, Req) ->
     try
         Key = <<"card:", Query/binary>>,
-        case card_cached(Query) of
+        case guide_applies(Query) andalso card_cached(Query) of
+            false ->
+                ok;
             {ok, Card} ->
                 sse_card(Req, Card);
             miss ->

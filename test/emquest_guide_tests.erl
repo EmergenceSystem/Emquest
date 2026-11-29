@@ -359,3 +359,33 @@ allow_list_mock_test() ->
                           emquest_guide:parse_marmiton(<<"<a href=\"/recettes/recette_a_1.aspx\">a</a>">>))
          end),
     ?assertNot(emquest_guide:allowed(<<"http://localhost:9999/x">>)).
+
+%% The SEO suffix Marmiton appends to its titles is dropped.
+seo_suffix_test() ->
+    Name = fun(N) ->
+               {ok, #{<<"name">> := R}} = emquest_guide:parse_recipe(recipe_page(N), ?URL),
+               R
+           end,
+    ?assertEqual(<<"Boeuf Bourguignon rapide">>,
+                 Name(<<"Boeuf Bourguignon rapide : la meilleure recette">>)),
+    ?assertEqual(<<"Tarte">>, Name(<<"Tarte: La Meilleure Recette">>)),
+    ?assertEqual(<<"Tarte aux fraises">>, Name(<<"Tarte aux fraises">>)).
+
+%% Site and page fetchers die with the worker: a fetch that never returns is
+%% not left running once await/2 has killed the worker.
+fetchers_die_with_worker_test() ->
+    Self = self(),
+    Fetch = fun(_) -> Self ! {fetcher, self()}, receive never -> ok end end,
+    Deadline = now_ms() + 300,
+    H = emquest_guide:start_with(fun() ->
+                                     emquest_guide:find(<<"recette tarte">>,
+                                                        #{fetch => Fetch, deadline => Deadline})
+                                 end),
+    ?assertEqual(none, emquest_guide:await(H, Deadline)),
+    Pids = collect_fetchers([]),
+    ?assert(Pids =/= []),
+    timer:sleep(200),
+    ?assertEqual([], [P || P <- Pids, is_process_alive(P)]).
+
+collect_fetchers(Acc) ->
+    receive {fetcher, P} -> collect_fetchers([P | Acc]) after 0 -> Acc end.

@@ -125,11 +125,11 @@ find(Query, #{fetch := Fetch, deadline := Deadline}) ->
                       fun parse_750g/1}],
             Self = self(),
             Tag = make_ref(),
-            Pids = [spawn(fun() -> Self ! {Tag, I, site_card(Fetch, Url, Parse, Topic, Stop)} end)
+            Pids = [spawn_link(fun() -> Self ! {Tag, I, site_card(Fetch, Url, Parse, Topic, Stop)} end)
                     || {I, {Url, Parse}} <- lists:enumerate(Sites)],
             try first_site(Tag, length(Sites), 1, Stop)
             after
-                [exit(P, kill) || P <- Pids],
+                [kill_linked(P) || P <- Pids],
                 flush(Tag)
             end
     end.
@@ -158,7 +158,7 @@ site_card(Fetch, SearchUrl, Parse, Topic, Stop) ->
 first_card(Urls, Fetch, Topic, Stop) ->
     Self = self(),
     Tag = make_ref(),
-    Pids = [spawn(fun() ->
+    Pids = [spawn_link(fun() ->
                       R = try
                               {ok, Html} = Fetch(U),
                               {ok, Card} = parse_recipe(Html, U),
@@ -170,9 +170,15 @@ first_card(Urls, Fetch, Topic, Stop) ->
                   end) || U <- Urls],
     try pick(Urls, Tag, Stop)
     after
-        [exit(P, kill) || P <- Pids],
+        [kill_linked(P) || P <- Pids],
         flush(Tag)
     end.
+
+%% Fetchers are linked to their caller (they die with it); unlink first so
+%% killing one does not take the caller down.
+kill_linked(P) ->
+    unlink(P),
+    exit(P, kill).
 
 %% Drop the answers that came after the winner, so nothing stays in the
 %% caller's mailbox.
@@ -495,7 +501,12 @@ optional(N, Card) ->
     maps:merge(Card, maps:from_list(Vals)).
 
 title(N) ->
-    clean(text(maps:get(<<"name">>, N, maps:get(<<"headline">>, N, <<>>)))).
+    strip_seo(clean(text(maps:get(<<"name">>, N, maps:get(<<"headline">>, N, <<>>))))).
+
+%% Marmiton titles end with " : la meilleure recette".
+strip_seo(Name) ->
+    re:replace(Name, <<"\s*:\s*la meilleure recette\s*$"/utf8>>, <<>>,
+               [caseless, unicode, {return, binary}]).
 
 %% Ingredients: strings or objects with a name.
 names(X) ->

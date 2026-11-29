@@ -83,8 +83,12 @@ card_live(_Config) ->
     ok.
 
 card_not_recipe(_Config) ->
+    %% a card planted under a non-recipe query must never be read
+    catch em_cache:put_in_cache(<<"card:tour eiffel">>,
+                                [#{<<"kind">> => <<"recipe">>, <<"name">> => <<"Planted">>}], 60),
     Resp = post(<<"tour eiffel">>),
     0 = count(Resp, <<"\"type\":\"card\"">>),
+    nomatch = re:run(Resp, <<"Planted">>),
     0 = hits(),
     ok.
 
