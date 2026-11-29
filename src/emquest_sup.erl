@@ -143,8 +143,16 @@ init([]) ->
         type     => worker,
         modules  => [emquest_health]
     },
+    EncoderChild = #{
+        id       => emquest_encoder,
+        start    => {emquest_encoder, start_link, []},
+        restart  => permanent,
+        shutdown => 5000,
+        type     => worker,
+        modules  => [emquest_encoder]
+    },
     {ok, {#{strategy => one_for_one, intensity => 5, period => 10},
-          ListenerChildren ++ [PopChild, LibrarianChild, HealthChild]}}.
+          ListenerChildren ++ [PopChild, LibrarianChild, HealthChild, EncoderChild]}}.
 
 %%====================================================================
 %% Internal

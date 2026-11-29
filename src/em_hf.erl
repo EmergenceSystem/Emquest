@@ -45,6 +45,14 @@ embed(Text) when is_binary(Text) ->
 embed_many([]) ->
     {ok, []};
 embed_many(Texts) when is_list(Texts) ->
+    case emquest_encoder:enabled() of
+        true  -> emquest_encoder:embed_many(Texts);
+        false -> embed_many_http(Texts)
+    end.
+
+%% @private
+-spec embed_many_http([binary()]) -> {ok, [[float()]]} | error.
+embed_many_http(Texts) ->
     _ = application:ensure_all_started(inets),
     Body = iolist_to_binary(json:encode(#{<<"texts">> => Texts})),
     Req  = {?EMBED_URL, [], "application/json", Body},

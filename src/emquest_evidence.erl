@@ -328,7 +328,11 @@ build(Query, Items, WikiRef, Deadline) ->
         false -> [];
         true ->
             Cands = candidates_from_items(Items) ++ emquest_wiki:await(WikiRef, Deadline),
-            select(Query, Cands, (opts())#{mode => lexical})
+            Mode = case emquest_encoder:enabled() of
+                       true  -> {encoder, fun emquest_encoder:embed_many/1};
+                       false -> lexical
+                   end,
+            select(Query, Cands, (opts())#{mode => Mode})
     end.
 
 %% @doc Selection options from `[evidence]'.
