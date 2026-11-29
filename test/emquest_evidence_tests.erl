@@ -98,10 +98,10 @@ encoder_receives_unmatched_wiki_sentences_test() ->
     %% item and Wikipedia positions overlap (0..): wiki sentences sharing no
     %% word with the query must still reach the encoder
     Items = cands([{<<"https://a.org">>, <<"Vegas">>, <<"Le Grand Prix de Las Vegas se court sur le Strip depuis 2023.">>}]),
-    Wiki = [#{text => <<"Cette ville du Nevada accueille ", (integer_to_binary(I))/binary, " millions de touristes.">>,
+    Wiki = [#{text => <<"Cette ville du Nevada accueille ", (integer_to_binary(100 + I))/binary, " millions de touristes.">>,
               title => <<"Ville">>, url => <<"https://fr.wikipedia.org/wiki/Ville">>,
               source => <<"wikipedia">>, title_only => false, pos => I}
-            || I <- lists:seq(0, 4)],
+            || I <- lists:seq(0, 8)],
     Me = self(),
     %% query on axis 0; each candidate 0.5 on axis 0 and 0.866 on its own axis
     Enc = fun(Ts) ->
@@ -115,10 +115,31 @@ encoder_receives_unmatched_wiki_sentences_test() ->
     Out = emquest_evidence:select(<<"grand prix las vegas">>, Items ++ Wiki,
                                   #{budget => 450, per_page => 10, mode => {encoder, Enc}}),
     receive {encoded, Texts} ->
-        %% query + 1 lexical item + 5 wiki sentences
-        ?assertEqual(7, length(Texts))
+        %% query + 1 lexical item + the 3 wiki sentences past the lead (6)
+        ?assertEqual(5, length(Texts))
     after 0 -> ?assert(false) end,
-    ?assertEqual(5, length([1 || #{source := <<"wikipedia">>} <- Out])).
+    ?assertEqual(9, length([1 || #{source := <<"wikipedia">>} <- Out])).
+
+wiki_lead_first_test() ->
+    Items = cands([{<<"https://a.org">>, <<"Vegas">>, <<"Le Grand Prix de Las Vegas se court sur le Strip depuis 2023.">>}]),
+    Wiki = [wiki(0, <<"Une ville du Nevada connue pour ses casinos.">>)],
+    E = emquest_evidence:select(<<"grand prix las vegas">>, Items ++ Wiki, opts()),
+    ?assertMatch([#{n := 1, source := <<"wikipedia">>}, #{n := 2, url := <<"https://a.org">>}], E).
+
+wiki_lead_kept_with_score_zero_test() ->
+    Wiki = [wiki(0, <<"Une ville du Nevada connue pour ses casinos.">>)],
+    ?assertMatch([#{source := <<"wikipedia">>}], emquest_evidence:select(<<"grand prix las vegas">>, Wiki, opts())).
+
+wiki_lead_at_most_six_test() ->
+    E = emquest_evidence:select(<<"grand prix las vegas">>, wiki_sentences(10), opts()),
+    ?assertEqual(6, length(E)),
+    ?assertEqual([wiki_text(I) || I <- lists:seq(0, 5)], [T || #{text := T} <- E]).
+
+wiki_lead_budget_test() ->
+    E = emquest_evidence:select(<<"grand prix las vegas">>, wiki_sentences(6),
+                                #{budget => 20, per_page => 3, mode => lexical}),
+    ?assert(length(E) < 6),
+    ?assert(lists:sum([ceil(byte_size(T) / 3.5) || #{text := T} <- E]) =< 20).
 
 null_and_empty_media_type_are_text_test() ->
     Items = [#{<<"label">> => <<"A title">>, <<"url">> => <<"https://a.org/1">>, <<"media_type">> => null},
@@ -130,3 +151,9 @@ opts() -> #{budget => 450, per_page => 3, mode => lexical}.
 cands(Triples) ->
     emquest_evidence:candidates_from_items(
         [#{<<"url">> => U, <<"label">> => T, <<"value">> => B} || {U, T, B} <- Triples]).
+wiki(Pos, Text) ->
+    #{text => Text, title => <<"Ville">>, url => <<"https://fr.wikipedia.org/wiki/Ville">>,
+      source => <<"wikipedia">>, title_only => false, pos => Pos}.
+wiki_text(I) ->
+    <<"Phrase numero ", (integer_to_binary(1000 + I * 13))/binary, " sur la ville du Nevada.">>.
+wiki_sentences(N) -> [wiki(I, wiki_text(I)) || I <- lists:seq(0, N - 1)].

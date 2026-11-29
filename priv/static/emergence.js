@@ -544,14 +544,17 @@ function evidenceApi(evidence) {
 function setSynthText(synthEl, textEl, text, evidence) {
     const E = evidenceApi(evidence);
     if (!E) { textEl.textContent = text; return; }
+    const shown = new Set([...text.matchAll(/\[(\d+)\]/g)].map(m => Number(m[1])));
     const r = E.refs(evidence);
     textEl.innerHTML = E.linkify(escHtml(text), r);
+    const cited = r.filter(x => shown.has(x.n));
     let ol = synthEl.querySelector('.syn-refs');
+    if (!cited.length) { if (ol) ol.remove(); return; }
     if (!ol) { ol = document.createElement('ol'); ol.className = 'syn-refs'; textEl.after(ol); }
-    ol.innerHTML = r.map(x => {
+    ol.innerHTML = cited.map(x => {
         const title = escHtml(x.title || x.url || ('#' + x.n));
         return `<li value="${x.n}">` + (x.url
-            ? `<a class="syn-ref" href="${escAttr(x.url)}" target="_blank" rel="noopener noreferrer">${title}</a>`
+            ? `<a class="syn-ref" href="${E.attr(x.url)}" target="_blank" rel="noopener noreferrer">${title}</a>`
             : title) + `</li>`;
     }).join('');
 }

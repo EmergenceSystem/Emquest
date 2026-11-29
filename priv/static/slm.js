@@ -12,11 +12,11 @@
  *   EmquestSLM.enabled()    -> bool            user opted in (persisted)
  *   EmquestSLM.setEnabled(v)
  *   EmquestSLM.summarize(query, items, { onProgress, onToken, evidence }) -> Promise<string>
- *   EmquestEvidence = { fallbackText, refs, linkify }  (server evidence helpers)
+ *   EmquestEvidence = { fallbackText, refs, linkify, attr }  (server evidence helpers)
  */
 
-import { buildMessages as buildEvidenceMessages, ground, fallbackText, refs, linkify }
-    from '/static/evidence_core.mjs?v=1';
+import { buildMessages as buildEvidenceMessages, ground, fallbackText, refs, linkify, attr }
+    from '/static/evidence_core.mjs?v=2';
 
 const MODEL   = 'Qwen2.5-0.5B-Instruct-q4f16_1-MLC';  /* ~350 MB, cached after first load */
 const PREF_KEY = 'emquest.slm.enabled';
@@ -171,7 +171,7 @@ async function translate(texts, lang, handlers) {
     return out;
 }
 
-window.EmquestEvidence = { fallbackText, refs, linkify };
+window.EmquestEvidence = { fallbackText, refs, linkify, attr };
 window.EmquestSLM = { supported, enabled, setEnabled, summarize, translate, preload, isTextItem, MODEL };
 
 /* Preload the model as early as possible so the first translate/summarise is

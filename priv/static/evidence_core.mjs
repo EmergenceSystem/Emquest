@@ -60,7 +60,7 @@ export function refs(entries) {
   return [...byN.values()].sort((a, b) => a.n - b.n);
 }
 
-const attr = (s) =>
+export const attr = (s) =>
   s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')
     .replace(/>/g, '&gt;').replace(/'/g, '&#39;');
 

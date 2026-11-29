@@ -28,6 +28,7 @@
 -define(MAX_ENCODED, 40).
 -define(MIN_SENTENCE_BYTES, 20).
 -define(WIKI, <<"wikipedia">>).
+-define(WIKI_LEAD, 6).
 
 -define(STOP, [
     %% French
@@ -185,18 +186,30 @@ select(Query, Cands, Opts) ->
     PerPage = maps:get(per_page, Opts, 3),
     Items = [#{cand => C, ws => words(<<(maps:get(title, C))/binary, " ", (maps:get(text, C))/binary>>)}
              || C <- Cands],
-    Scored = lexical(words(Query), Items),
+    {Lead, Rest} = wiki_lead(Items),
+    Scored = lexical(words(Query), Rest),
     {Ranked, Dup} =
         case maps:get(mode, Opts, lexical) of
             {encoder, Encode} ->
-                case encoded(Query, Scored, Items, Encode) of
+                case encoded(Query, Scored, Rest, Encode) of
                     {ok, R} -> {R, cosine};
                     error -> {Scored, jaccard}
                 end;
             _ -> {Scored, jaccard}
         end,
-    Kept = walk(sort(Ranked), Budget, PerPage, Dup),
+    Kept = walk(Lead ++ sort(Ranked), Budget, PerPage, Dup),
     number(Kept).
+
+%% The first ?WIKI_LEAD Wikipedia candidates in article order lead the
+%% evidence (they are the chosen article); the rest compete by score.
+wiki_lead(Items) ->
+    Wiki = lists:sort(fun(#{cand := #{pos := A}}, #{cand := #{pos := B}}) -> A =< B end,
+                      [I || I = #{cand := #{source := ?WIKI}} <- Items]),
+    Lead = [I#{lead => true} || I <- lists:sublist(Wiki, ?WIKI_LEAD)],
+    LeadKeys = sets:from_list([key(I) || I <- Lead]),
+    {Lead, [I || I <- Items, not sets:is_element(key(I), LeadKeys)]}.
+
+key(#{cand := #{url := U, pos := P}}) -> {U, P}.
 
 %% Items with their lexical score, those scoring 0 dropped.
 lexical(QWords, Items) ->
@@ -249,7 +262,10 @@ walk(Items, Budget, PerPage, Dup) -> walk(Items, Budget, PerPage, Dup, #{}, [], 
 walk([], _Left, _PerPage, _Dup, _Pages, _Seen, Acc) -> lists:reverse(Acc);
 walk([I = #{cand := C = #{text := Text, url := Url}} | Rest], Left, PerPage, Dup, Pages, Seen, Acc) ->
     N = maps:get(Url, Pages, 0),
-    case N >= PerPage orelse duplicate(I, Seen, Dup) of
+    %% the per-page cap does not apply to the Wikipedia lead, but its
+    %% sentences count towards the page
+    Capped = N >= PerPage andalso not maps:is_key(lead, I),
+    case Capped orelse duplicate(I, Seen, Dup) of
         true -> walk(Rest, Left, PerPage, Dup, Pages, Seen, Acc);
         false ->
             Cost = cost(Text),
@@ -265,10 +281,12 @@ walk([I = #{cand := C = #{text := Text, url := Url}} | Rest], Left, PerPage, Dup
             end
     end.
 
-duplicate(#{vec := V}, Seen, cosine) ->
-    lists:any(fun(#{vec := W}) -> em_vec:cosine(V, W) >= ?COSINE_DUP end, Seen);
-duplicate(#{ws := Ws}, Seen, _) ->
-    lists:any(fun(#{ws := Other}) -> jaccard(Ws, Other) >= ?JACCARD_DUP end, Seen).
+duplicate(I, Seen, Dup) ->
+    lists:any(fun(Other) -> near(I, Other, Dup) end, Seen).
+
+%% Lead sentences carry no vector: they are compared lexically.
+near(#{vec := V}, #{vec := W}, cosine) -> em_vec:cosine(V, W) >= ?COSINE_DUP;
+near(#{ws := A}, #{ws := B}, _) -> jaccard(A, B) >= ?JACCARD_DUP.
 
 jaccard([], []) -> 1.0;
 jaccard(A, B) ->
