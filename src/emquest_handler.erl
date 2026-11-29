@@ -483,7 +483,7 @@ maybe_cache(Query, FinalSids, ItemsBySid) ->
 %% and what evidence is built from).
 -spec ranked_items([non_neg_integer()], map()) -> [map()].
 ranked_items(Sids, ItemsBySid) ->
-    [normalise_item(maps:get(Sid, ItemsBySid, #{})) || Sid <- Sids].
+    [normalise_item(maps:get(Sid, ItemsBySid)) || Sid <- Sids, is_map_key(Sid, ItemsBySid)].
 
 %%====================================================================
 %% Streaming disco collection
@@ -1346,9 +1346,7 @@ sse_evidence(Req, Entries) ->
         <<"type">>    => <<"evidence">>,
         <<"entries">> => Entries
     })),
-    cowboy_req:stream_body(<<"data: ", Payload/binary, "
-
-">>, nofin, Req).
+    cowboy_req:stream_body(<<"data: ", Payload/binary, "\n\n">>, nofin, Req).
 
 %% @private
 %% @doc Send a `reorder' SSE event with the final ranked sid list and scores.
