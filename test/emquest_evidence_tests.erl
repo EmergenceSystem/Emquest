@@ -75,6 +75,30 @@ to_json_test() ->
     [J] = emquest_evidence:to_json([#{n => 1, text => <<"t">>, url => <<"u">>, title => <<"ti">>, source => <<"s">>}]),
     ?assertEqual(#{<<"n">> => 1, <<"text">> => <<"t">>, <<"url">> => <<"u">>, <<"title">> => <<"ti">>, <<"source">> => <<"s">>}, J).
 
+encoder_pool_capped_and_vectors_rank_test() ->
+    Cs = cands([{<<"https://s", (integer_to_binary(I))/binary, ".org">>, <<"Vegas">>,
+                 <<"Le Grand Prix de Las Vegas attire ", (integer_to_binary(1000 + I))/binary, " fans venus de ", (integer_to_binary(2000 + I))/binary, " villes.">>}
+                || I <- lists:seq(1, 60)]),
+    Me = self(),
+    %% the query and the 30th candidate text share a vector; others are orthogonal-ish
+    Enc = fun([_Q | Texts]) ->
+              Me ! {encoded, length(Texts) + 1},
+              Vecs = [case binary:match(T, <<"1030">>) of
+                          nomatch -> [0.1, 1.0];
+                          _ -> [1.0, 0.0]
+                      end || T <- Texts],
+              {ok, [[1.0, 0.0] | Vecs]}
+          end,
+    [First | _] = emquest_evidence:select(<<"grand prix las vegas">>, Cs,
+                     #{budget => 450, per_page => 3, mode => {encoder, Enc}}),
+    receive {encoded, N} -> ?assert(N =< 41) after 0 -> ?assert(false) end,
+    ?assertMatch(#{url := <<"https://s30.org">>}, First).
+
+null_and_empty_media_type_are_text_test() ->
+    Items = [#{<<"label">> => <<"A title">>, <<"url">> => <<"https://a.org/1">>, <<"media_type">> => null},
+             #{<<"label">> => <<"B title">>, <<"url">> => <<"https://b.org/1">>, <<"media_type">> => <<>>}],
+    ?assertEqual(2, length(emquest_evidence:candidates_from_items(Items))).
+
 %% helpers
 opts() -> #{budget => 450, per_page => 3, mode => lexical}.
 cands(Triples) ->

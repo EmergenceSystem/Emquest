@@ -128,6 +128,8 @@ text_item(I) ->
     case {maps:get(<<"media_type">>, I, undefined), maps:is_key(<<"doc_type">>, I)} of
         {_, true} -> true;
         {undefined, _} -> true;
+        {null, _} -> true;
+        {<<>>, _} -> true;
         {<<"text">>, _} -> true;
         {<<"document">>, _} -> true;
         _ -> false
@@ -213,12 +215,12 @@ lexical(QWords, Items) ->
                 Hit > 0]
     end.
 
-%% Encoder mode: the lexical top ?MAX_ENCODED (plus every Wikipedia
-%% candidate) scored by cosine to the query, those under ?MIN_SIM dropped.
+%% Encoder mode: the lexical top ?MAX_ENCODED (Wikipedia candidates
+%% compete with their lexical score, 0 when none) scored by cosine to the query, those under ?MIN_SIM dropped.
 encoded(Query, Lexical, Items, Encode) ->
-    Top = lists:sublist(sort(Lexical), ?MAX_ENCODED),
-    Wiki = [I || I = #{cand := #{source := ?WIKI}} <- Items],
-    Pool = dedup_pos(Top ++ Wiki),
+    Wiki = [I#{score => 0.0} || I = #{cand := #{source := ?WIKI, pos := P}} <- Items,
+                                not lists:any(fun(#{cand := #{pos := Q}}) -> Q =:= P end, Lexical)],
+    Pool = lists:sublist(sort(Lexical ++ Wiki), ?MAX_ENCODED),
     case Pool of
         [] -> {ok, []};
         _ ->
@@ -231,15 +233,6 @@ encoded(Query, Lexical, Items, Encode) ->
                 _ -> error
             end
     end.
-
-dedup_pos(Items) ->
-    {Out, _} = lists:foldl(fun(I = #{cand := #{pos := P}}, {Acc, Seen}) ->
-                               case Seen of
-                                   #{P := _} -> {Acc, Seen};
-                                   _ -> {[I | Acc], Seen#{P => true}}
-                               end
-                           end, {[], #{}}, Items),
-    lists:reverse(Out).
 
 %% Real sentences first, then by score, then by order of appearance.
 sort(Items) ->
