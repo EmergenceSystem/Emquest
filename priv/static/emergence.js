@@ -282,6 +282,7 @@ function newTurn(query) {
         `<div class="turn-head">`
         +   `<div class="bubble-user"><div class="u">${escHtml(query)}</div></div>`
         +   `<div class="bubble-ai">${AI_AVATAR}<div class="ai-body">`
+        +     `<div class="recipe-card" hidden></div>`
         +     `<div class="synthesis"><div class="syn-label">SYNTHESIS <span class="syn-badge-off">${T('no summary')}</span></div>`
         +     `<div class="syn-text muted">…</div></div>`
         +     `<div class="progress-log"><div class="pbar"><div class="pbar-fill"></div></div><span class="pbar-count"></span></div>`
@@ -295,6 +296,7 @@ function newTurn(query) {
     return {
         el, query,
         listEl: el.querySelector('.items-list'),
+        cardEl: el.querySelector('.recipe-card'),
         synthEl: el.querySelector('.synthesis'),
         synthTextEl: el.querySelector('.syn-text'),
         badgeEl: el.querySelector('.syn-badge-off'),
@@ -316,6 +318,7 @@ function renderSavedTurn(rec) {
         `<div class="turn-head">`
         +   userBubble
         +   `<div class="bubble-ai">${AI_AVATAR}<div class="ai-body">`
+        +     `<div class="recipe-card" hidden></div>`
         +     `<div class="synthesis"><div class="syn-label">SYNTHESIS <span class="syn-badge-off">${T('no summary')}</span></div>`
         +     `<div class="syn-text">${escHtml(rec.synthesis || '')}</div></div>`
         +   `</div></div>`
@@ -324,6 +327,7 @@ function renderSavedTurn(rec) {
         +   (rec.items && rec.items.length ? `<div class="res-label">RESULTS · ${rec.items.length}</div><ul class="items-list"></ul>` : '')
         + `</div>`;
     fluxInner().appendChild(el);
+    showCard(el.querySelector('.recipe-card'), rec.card);
     if (evidenceApi(rec.evidence)) {
         /* Saved evidence wins over any stored synthesis text (older turns may
          * hold text from the removed in-browser model). */
@@ -516,6 +520,13 @@ function handleEvent(t, event) {
             if (t.items.size) renderSynthesis(t);
             break;
 
+        case 'card':
+            if (event.card && event.card.kind === 'recipe') {
+                t.card = event.card;
+                showCard(t.cardEl, t.card);
+            }
+            break;
+
         case 'error':
             showTurnError(t, event.message);
             break;
@@ -587,6 +598,14 @@ function renderSynthesis(t) {
     t.synthTextEl.classList.remove('muted');
 }
 
+/* Fill the turn's recipe-card slot (no-op when the helper or card is absent). */
+function showCard(slot, card) {
+    const C = window.EmquestCard;
+    if (!slot || !card || !C) return;
+    slot.innerHTML = C.recipeHtml(card, T);
+    slot.hidden = false;
+}
+
 async function persistTurn(t) {
     if (t._saved) return;
     t._saved = true;
@@ -599,6 +618,7 @@ async function persistTurn(t) {
         const seq = conv.seq || 0;
         const rec = { convId: currentConvId, seq, query: t.query, ts: Date.now(), synthesis: t.synthTextEl ? t.synthTextEl.textContent : '', items };
         if (Array.isArray(t.evidence) && t.evidence.length) rec.evidence = t.evidence;
+        if (t.card) rec.card = t.card;
         const bytes = byteLen(rec);
         await cPut('turns', rec);
         conv.seq = seq + 1; conv.updatedAt = Date.now(); conv.bytes = (conv.bytes || 0) + bytes;

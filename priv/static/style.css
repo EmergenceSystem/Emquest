@@ -915,6 +915,26 @@ body { overflow: hidden; min-height: 0; }
 .syn-ref { color: var(--text-url); }
 .syn-ref:hover { text-decoration: underline; }
 .syn-text b { color: var(--neon); font-weight: 600; }
+.recipe-card {
+    background: var(--glass); border: 1px solid var(--glass-brd);
+    border-radius: 14px; padding: 0.85rem 1rem; margin-bottom: 0.7rem;
+    backdrop-filter: blur(12px);
+}
+.recipe-card[hidden] { display: none; }
+.rc-label { font-size: 0.58rem; font-weight: 700; letter-spacing: 0.2em; color: var(--green-dim); margin-bottom: 0.4rem; }
+.rc-name { margin: 0 0 0.3rem; font-size: 1rem; color: var(--neon); font-weight: 600; }
+.rc-meta { font-size: 0.72rem; color: var(--muted); margin-bottom: 0.6rem; }
+.rc-cols { display: block; font-family: var(--font-sans); font-size: 0.84rem; line-height: 1.6; color: var(--text-primary); }
+.rc-cols h4 { margin: 0.5rem 0 0.25rem; font-size: 0.6rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--green-dim); }
+.rc-cols ul, .rc-cols ol { margin: 0; padding-left: 1.3rem; }
+.rc-cols li { margin: 0.15rem 0; }
+.rc-cols li b { color: var(--neon); font-weight: 600; }
+.rc-src { margin-top: 0.6rem; font-size: 0.7rem; color: var(--muted); }
+.rc-src a { color: var(--text-url); }
+.rc-src a:hover { text-decoration: underline; }
+@media (min-width: 720px) {
+    .rc-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 1.2rem; }
+}
 .res-label { font-size: 0.6rem; letter-spacing: 0.12em; color: var(--muted); margin: 0.2rem 0 0.6rem; }
 
 /* Results inside a bubble: single column reads better than the wide grid */
