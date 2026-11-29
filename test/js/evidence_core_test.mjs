@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildMessages, ground, fallbackText, refs, linkify } from '../../priv/static/evidence_core.mjs';
+import { summaryText, refs, linkify } from '../../priv/static/evidence_core.mjs';
 
 const E = [
   { n: 1, text: 'La tour Eiffel mesure 324 mètres.', url: 'https://example.org/a?x=1&y=2', title: 'Tour Eiffel', source: 'wiki' },
@@ -10,51 +10,29 @@ const E = [
   { n: 4, text: 'Fourth fact.', url: 'https://example.org/d', title: 'D', source: 'z' },
 ];
 
-test('buildMessages numbers evidence lines', () => {
-  const m = buildMessages('tour', E.slice(0, 2), 'en');
-  assert.equal(m.length, 2);
-  assert.equal(m[0].role, 'system');
-  assert.match(m[0].content, /^You summarise search evidence\./);
-  assert.ok(!m[0].content.includes('Write the answer in'));
-  assert.equal(m[1].role, 'user');
-  assert.equal(m[1].content,
-    'Query: tour\n\nEvidence:\n[1] La tour Eiffel mesure 324 mètres.\n[1] Elle a ouvert en 1889.');
+test('summaryText groups consecutive same-source sentences', () => {
+  assert.equal(
+    summaryText([{ n: 1, text: 'A.' }, { n: 1, text: 'B.' }, { n: 2, text: 'C.' }]),
+    'A. B. [1] C. [2]');
+  assert.equal(summaryText(E.slice(0, 3)),
+    'La tour Eiffel mesure 324 mètres. Elle a ouvert en 1889. [1] Gustave Eiffel was an engineer. [2]');
 });
 
-test('buildMessages asks for lang when not en', () => {
-  const m = buildMessages('tour', E, 'fr');
-  assert.match(m[0].content, /Write the answer in fr\.$/);
+test('summaryText caps sentences', () => {
+  assert.equal(summaryText(E, { maxSentences: 2 }),
+    'La tour Eiffel mesure 324 mètres. Elle a ouvert en 1889. [1]');
+  assert.equal(summaryText(E).split('[').length - 1, 4);
 });
 
-test('ground keeps grounded sentence', () => {
-  const t = 'La tour Eiffel mesure 324 mètres [1]. Elle a ouvert en 1889 [1].';
-  assert.equal(ground(t, E, 'fr'), t);
+test('summaryText caps chars but keeps first entry', () => {
+  assert.equal(summaryText([{ n: 1, text: 'A.' }, { n: 2, text: 'B.' }, { n: 3, text: 'C.' }], { maxChars: 5 }),
+    'A. [1] B. [2]');
+  assert.equal(summaryText([{ n: 1, text: 'A very long first sentence.' }, { n: 2, text: 'B.' }], { maxChars: 3 }),
+    'A very long first sentence. [1]');
 });
 
-test('ground drops invented number', () => {
-  const out = ground('La tour mesure 324 mètres [1]. Elle pèse 7300 tonnes [1].', E, 'en');
-  assert.equal(out, 'La tour mesure 324 mètres [1].');
-});
-
-test('ground drops unknown proper noun in fr only', () => {
-  const t = 'La tour est célèbre. Elle fut visitée par Napoléon.';
-  assert.equal(ground(t, E, 'fr'), 'La tour est célèbre.');
-  assert.equal(ground(t, E, 'en'), t);
-  assert.equal(ground('Elle est belle. Gustave Eiffel fut ingénieur.', E, 'fr'),
-    'Elle est belle. Gustave Eiffel fut ingénieur.');
-});
-
-test('ground strips unknown citations', () => {
-  assert.equal(ground('La tour mesure 324 mètres [9].', E, 'fr'), 'La tour mesure 324 mètres.');
-});
-
-test('ground returns empty when nothing kept', () => {
-  assert.equal(ground('Il y a 999 choses.', E, 'en'), '');
-});
-
-test('fallbackText cites three', () => {
-  assert.equal(fallbackText(E), 'La tour Eiffel mesure 324 mètres. [1] Elle a ouvert en 1889. [1] Gustave Eiffel was an engineer. [2]');
-  assert.equal(fallbackText([]), '');
+test('summaryText of empty list is empty', () => {
+  assert.equal(summaryText([]), '');
 });
 
 test('refs keeps only http(s) urls', () => {

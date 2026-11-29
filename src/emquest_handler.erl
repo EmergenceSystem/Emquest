@@ -68,7 +68,7 @@ init(Req0, index) ->
             {500, <<"Internal Server Error">>, <<"text/plain">>}
     end,
     %% index (Terminal Glass) has no inline handlers → script-src 'self';
-    %% the app CSP additionally permits the on-device SLM (wasm + model CDN).
+    %% the app CSP additionally permits on-device speech-to-text (wasm + model CDN).
     {ok, cowboy_req:reply(Code, security_headers_app(CT), Body, Req0), index};
 
 init(Req0, drift) ->
@@ -1266,7 +1266,7 @@ bad_method(Req, Tag) ->
 %% fonts.gstatic.com because every template (index/drift/network) links
 %% Google Fonts — without it the base policy would silently break font
 %% loading on every HTML page. The search page uses the looser
-%% {@link security_headers_app/1} instead (on-device SLM).
+%% {@link security_headers_app/1} instead (on-device speech-to-text).
 -spec security_headers(binary()) -> map().
 security_headers(ContentType) ->
     #{<<"content-type">>            => ContentType,
@@ -1281,15 +1281,12 @@ security_headers(ContentType) ->
       <<"referrer-policy">>         => <<"no-referrer">>}.
 
 %% @doc CSP for the search app page (index.html) only. Same hardening as
-%% security_headers/1 plus exactly what the on-device SLM needs
-%% (priv/static/slm.js -> vendored priv/static/vendor/web-llm.js):
-%%   * `'wasm-unsafe-eval'' in script-src   — WebLLM compiles WebAssembly.
-%%   * huggingface.co + *.huggingface.co + *.hf.co in connect-src — model
-%%     weights + mlc-chat-config.json are fetched from HF, and large weight
-%%     shards now redirect to the HF Xet CDN (us.aws.cdn.hf.co, *.hf.co).
-%%   * raw.githubusercontent.com in connect-src — the model wasm lib
-%%     (mlc-ai/binary-mlc-llm-libs/.../web-llm-models/*.wasm) is fetched
-%%     then instantiated in the browser.
+%% security_headers/1 plus exactly what on-device speech-to-text needs
+%% (priv/static/stt.js, transformers.js + the vendored onnxruntime wasm):
+%%   * `'wasm-unsafe-eval'' in script-src   — onnxruntime compiles WebAssembly.
+%%   * huggingface.co + *.huggingface.co + *.hf.co in connect-src — Whisper
+%%     model weights are fetched from HF, and large weight shards redirect to
+%%     the HF Xet CDN (us.aws.cdn.hf.co, *.hf.co).
 %% The library itself is served same-origin, so script-src stays 'self';
 %% no external <script> host is permitted. Every OTHER page keeps the
 %% strict policy (connect-src 'self', no wasm-unsafe-eval).
@@ -1302,7 +1299,7 @@ security_headers_app(ContentType) ->
             "font-src 'self' https://fonts.gstatic.com data:; "
             "img-src 'self' https: data:; media-src 'self' https:; "
             "connect-src 'self' https://huggingface.co https://*.huggingface.co "
-            "https://*.hf.co https://raw.githubusercontent.com; "
+            "https://*.hf.co; "
             "frame-ancestors 'none'; base-uri 'self'; form-action 'self'">>,
       <<"x-content-type-options">>  => <<"nosniff">>,
       <<"x-frame-options">>         => <<"DENY">>,

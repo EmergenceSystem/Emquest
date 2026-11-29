@@ -1,8 +1,9 @@
 /**
  * i18n.js — client-side UI localisation for the Emergence search app.
  *
- * The on-device SLM (slm.js) translates the whole UI into any language the user
- * types; translations are cached per language in localStorage (one-time cost).
+ * The UI is translated from the curated dictionaries in i18n_dict.js (strings a
+ * dictionary does not cover stay in English); the resulting map is cached per
+ * language in localStorage.
  * Static markup opts in with data-i18n / data-i18n-attr; JS-built strings go
  * through t(). Exposed as window.EmquestI18n.
  */
@@ -73,12 +74,10 @@
 
     /* ---- JS-string registry: strings passed to t() before any DOM scan ---- */
     const JS_STRINGS = [
-        'llm offline', 'local ai', 'local · loading model…', 'local · loading model',
-        'local · summarising…', 'used of', 'No results found for this query.',
+        'no summary', 'from sources', 'used of', 'No results found for this query.',
         'No searches yet.',
         'Delete ALL saved searches from this device? This cannot be undone.',
-        'Requires on-device AI (WebGPU)', 'Enable on-device AI above to translate',
-        'Listed languages work offline; others need on-device AI (WebGPU)',
+        'Only the listed languages are translated',
         'Please confirm', 'Notice', 'Cancel', 'OK',
         'Apply', 'Language',
         'result', 'results', 'aggregated', 'top domain',
@@ -90,7 +89,7 @@
 
     /* Bump when the curated dictionaries (i18n_dict.js) change, to invalidate
      * per-language caches that were built against the old translations. */
-    const I18N_REV = '4';
+    const I18N_REV = '5';
     /* Normalise a source for dictionary lookup: HTML markup emits &nbsp;
      * (U+00A0) which reaches the DOM as a non-breaking space; dictionary keys
      * are written with plain spaces, so fold it before matching. */
@@ -111,9 +110,6 @@
         return v != null ? v : source;
     }
     function allSources() { return [...new Set([...collectDom(domNodes()), ..._seen])]; }
-    function supported() {
-        return (window.EmquestSLM && window.EmquestSLM.supported) ? window.EmquestSLM.supported() : Promise.resolve(false);
-    }
     function readCache(lang) { try { return JSON.parse(localStorage.getItem(cacheKey(lang)) || 'null'); } catch (_) { return null; } }
     function writeCache(lang, obj) { try { localStorage.setItem(cacheKey(lang), JSON.stringify(obj)); } catch (_) {} }
 
@@ -132,26 +128,13 @@
         const ver = verOf(sources);
         let cache = readCache(lang);
         if (!cacheValid(cache, ver)) {
-            /* Curated human dictionary first (perfect, instant, no WebGPU); the
-             * SLM only fills strings the dictionary does not cover. */
+            /* Curated human dictionary only; strings it does not cover stay
+             * as the English source. */
             const dict = (window.EmquestI18nDict && window.EmquestI18nDict[lang]) || {};
             const map = {};
-            const missing = [];
             for (const s of sources) {
                 const d = dict[norm(s)];
-                if (d != null) map[s] = d; else missing.push(s);
-            }
-            if (missing.length) {
-                let translations = [];
-                try {
-                    if (window.EmquestSLM && (await supported())
-                        && window.EmquestSLM.enabled && window.EmquestSLM.enabled()) {
-                        translations = await window.EmquestSLM.translate(missing, lang, handlers);
-                    }
-                } catch (_) { translations = []; }
-                missing.forEach((s, i) => {
-                    map[s] = (translations[i] != null && translations[i] !== '') ? translations[i] : s;
-                });
+                if (d != null) map[s] = d;
             }
             cache = { ver, map: mergeMap(sources, map) };
             writeCache(lang, cache);
@@ -169,7 +152,7 @@
         else { _lang = 'en'; }
     }
 
-    window.EmquestI18n = { current, t, setLanguage, apply, supported, boot,
+    window.EmquestI18n = { current, t, setLanguage, apply, boot,
                            _catalogVersion: catalogVersion };
 
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

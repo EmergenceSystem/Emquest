@@ -1,53 +1,26 @@
-// Pure helpers (no DOM) for the in-browser summariser: prompt building,
-// grounding of the model output against the evidence, cited fallback, refs.
+// Pure helpers (no DOM) for the evidence summary: cited extractive summary
+// text, source refs, and [n] linkification.
 
-const SYSTEM =
-  'You summarise search evidence. Using ONLY the numbered sentences, write one paragraph ' +
-  'that answers the query. The first sentence names the subject. Short sentences, one fact ' +
-  'per sentence. Cite sources inline as [n]. Do not invent facts. If the sentences do not ' +
-  'answer the query, say the evidence is insufficient.';
-
-const norm = (s) => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
-const numNorm = (s) => s.replace(',', '.');
-
-export function buildMessages(query, entries, lang) {
-  const system = lang && lang !== 'en' ? `${SYSTEM} Write the answer in ${lang}.` : SYSTEM;
-  const lines = entries.map((e) => `[${e.n}] ${e.text}`).join('\n');
-  return [
-    { role: 'system', content: system },
-    { role: 'user', content: `Query: ${query}\n\nEvidence:\n${lines}` },
-  ];
-}
-
-export function ground(text, entries, lang) {
-  const known = new Set(entries.map((e) => e.n));
-  const evText = entries.map((e) => e.text).join(' ');
-  const evNums = new Set((evText.match(/\d+(?:[.,]\d+)?/g) || []).map(numNorm));
-  const evNorm = norm(evText + ' ' + entries.map((e) => e.title || '').join(' '));
-
-  const cleaned = text.replace(/\s*\[(\d+)\]/g, (m, k) => (known.has(Number(k)) ? m : ''));
-  const sentences = cleaned.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
-
-  const kept = sentences.filter((s) => {
-    const bare = s.replace(/\[\d+\]/g, ' ');
-    for (const n of bare.match(/\d+(?:[.,]\d+)?/g) || []) {
-      if (!evNums.has(numNorm(n))) return false;
-    }
-    if (lang === 'fr') {
-      const words = bare.match(/[\p{L}][\p{L}'’-]*/gu) || [];
-      for (const w of words.slice(1)) {
-        if (/^\p{Lu}/u.test(w) && w.replace(/[^\p{L}]/gu, '').length >= 3 && !evNorm.includes(norm(w))) {
-          return false;
-        }
-      }
-    }
-    return true;
-  });
-  return kept.join(' ');
-}
-
-export function fallbackText(entries, max = 3) {
-  return entries.slice(0, max).map((e) => `${e.text} [${e.n}]`).join(' ');
+/* Cited extractive summary: the server-chosen evidence sentences, in order,
+ * with the [n] citation written once at the end of each run of sentences that
+ * share a source ("S1 S2 [1] S3 [2]"). Stops before exceeding maxSentences or
+ * maxChars, but always keeps at least the first entry. */
+export function summaryText(entries, { maxSentences = 6, maxChars = 700 } = {}) {
+  const groups = [];
+  let count = 0;
+  let chars = 0;
+  for (const e of entries || []) {
+    const text = String(e.text || '').trim();
+    if (!text) continue;
+    const add = text.length + (count ? 1 : 0);
+    if (count > 0 && (count >= maxSentences || chars + add > maxChars)) break;
+    const last = groups[groups.length - 1];
+    if (last && last.n === e.n) last.parts.push(text);
+    else groups.push({ n: e.n, parts: [text] });
+    count++;
+    chars += add;
+  }
+  return groups.map((g) => `${g.parts.join(' ')} [${g.n}]`).join(' ');
 }
 
 export function refs(entries) {
@@ -72,4 +45,8 @@ export function linkify(escapedHtml, refList) {
       ? `<a class="syn-ref" href="${attr(url)}" target="_blank" rel="noopener noreferrer">[${k}]</a>`
       : m;
   });
+}
+
+if (typeof window !== 'undefined') {
+  window.EmquestEvidence = { summaryText, refs, linkify, attr };
 }

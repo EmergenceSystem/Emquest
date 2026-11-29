@@ -6,7 +6,7 @@
  * device. Exposed as window.EmquestSTT (loaded as a module).
  *
  *   EmquestSTT.supported()  -> Promise<bool>
- *   EmquestSTT.enabled()    -> bool   (shares the on-device-AI preference)
+ *   EmquestSTT.enabled()    -> bool   (on-device voice-input preference)
  *   EmquestSTT.preload({onProgress}) -> Promise   (warm the model)
  *   EmquestSTT.transcribe(pcm16k, {language, onProgress}) -> Promise<string>
  */
@@ -22,7 +22,7 @@ const IS_MOBILE = (() => {
     } catch (_) { return false; }
 })();
 const MODEL    = IS_MOBILE ? 'onnx-community/whisper-small' : 'onnx-community/whisper-large-v3-turbo';
-const PREF_KEY = 'emquest.slm.enabled';            /* shared on-device-AI toggle */
+const PREF_KEY = 'emquest.slm.enabled';            /* on-device voice-input toggle (key name kept for compatibility) */
 
 /* Self-host the ONNX runtime wasm (CSP: no external hosts); fetch weights from
  * the HF hub (CSP connect-src allows huggingface.co + *.hf.co). */
@@ -112,6 +112,6 @@ async function transcribe(pcm16k, handlers) {
 window.EmquestSTT = { supported, enabled, preload, transcribe, langToWhisper, isReady, MODEL };
 
 /* Preload the model at boot when enabled + supported (accepted first-load cost
- * alongside the SLM). */
+ * on first visit). */
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => { preload(); });
 else preload();

@@ -5,10 +5,9 @@
  * bottom composer. Each search is a turn: a user bubble + an assistant
  * bubble (synthesis slot + streamed result cards).
  *
- * The synthesis slot is filled by the on-device SLM (see slm.js): a
- * deterministic summary shows first and stays as the fallback, and the
- * in-browser model streams a real summary over it when WebGPU is
- * available (badge "llm offline" when it is not).
+ * The synthesis slot shows the cited extractive summary: the server-chosen
+ * evidence sentences with linked [n] citations (evidence_core.mjs). Without
+ * evidence it falls back to a deterministic one-line count (badge "no summary").
  *
  * Conversations persist in IndexedDB (db `emquest_chat`, separate from the
  * base `emergence`/prefs store). Only text + metadata count against the
@@ -283,7 +282,7 @@ function newTurn(query) {
         `<div class="turn-head">`
         +   `<div class="bubble-user"><div class="u">${escHtml(query)}</div></div>`
         +   `<div class="bubble-ai">${AI_AVATAR}<div class="ai-body">`
-        +     `<div class="synthesis"><div class="syn-label">SYNTHESIS <span class="syn-badge-off">${T('llm offline')}</span></div>`
+        +     `<div class="synthesis"><div class="syn-label">SYNTHESIS <span class="syn-badge-off">${T('no summary')}</span></div>`
         +     `<div class="syn-text muted">…</div></div>`
         +     `<div class="progress-log"><div class="pbar"><div class="pbar-fill"></div></div><span class="pbar-count"></span></div>`
         +   `</div></div>`
@@ -317,7 +316,7 @@ function renderSavedTurn(rec) {
         `<div class="turn-head">`
         +   userBubble
         +   `<div class="bubble-ai">${AI_AVATAR}<div class="ai-body">`
-        +     `<div class="synthesis"><div class="syn-label">SYNTHESIS <span class="syn-badge-off">${T('llm offline')}</span></div>`
+        +     `<div class="synthesis"><div class="syn-label">SYNTHESIS <span class="syn-badge-off">${T('no summary')}</span></div>`
         +     `<div class="syn-text">${escHtml(rec.synthesis || '')}</div></div>`
         +   `</div></div>`
         + `</div>`
@@ -326,7 +325,12 @@ function renderSavedTurn(rec) {
         + `</div>`;
     fluxInner().appendChild(el);
     if (evidenceApi(rec.evidence)) {
-        setSynthText(el.querySelector('.synthesis'), el.querySelector('.syn-text'), rec.synthesis || '', rec.evidence);
+        /* Saved evidence wins over any stored synthesis text (older turns may
+         * hold text from the removed in-browser model). */
+        setSynthText(el.querySelector('.synthesis'), el.querySelector('.syn-text'),
+            window.EmquestEvidence.summaryText(rec.evidence), rec.evidence);
+        const b = el.querySelector('.syn-badge-off');
+        if (b) { b.textContent = T('from sources'); b.className = 'syn-badge-local'; }
     }
     const list = el.querySelector('.items-list');
     if (list && rec.items) rec.items.forEach((item, i) => {
@@ -509,6 +513,7 @@ function handleEvent(t, event) {
 
         case 'evidence':
             t.evidence = Array.isArray(event.entries) ? event.entries : [];
+            if (t.items.size) renderSynthesis(t);
             break;
 
         case 'error':
@@ -534,7 +539,7 @@ function deterministicSynthesis(items) {
     return bits.join(' · ') + '.';
 }
 
-/* Server evidence helpers (exposed by slm.js; absent => plain-text floor). */
+/* Server evidence helpers (exposed by evidence_core.mjs; absent => plain-text floor). */
 function evidenceApi(evidence) {
     const E = window.EmquestEvidence;
     return (E && Array.isArray(evidence) && evidence.length) ? E : null;
@@ -559,8 +564,8 @@ function setSynthText(synthEl, textEl, text, evidence) {
     }).join('');
 }
 
-/* Fill the slot: deterministic floor first, then let the on-device SLM
- * (WebGPU only, opt-in) stream a real summary over it. */
+/* Fill the slot: the cited extractive summary when the server sent evidence
+ * (re-run when the evidence event lands), else the deterministic floor. */
 function renderSynthesis(t) {
     if (!t.synthTextEl || t._answered) return;
     const ordered = (t.order.length ? t.order : [...t.items.keys()]);
@@ -571,44 +576,15 @@ function renderSynthesis(t) {
         return;
     }
     const ev = evidenceApi(t.evidence) ? t.evidence : null;
-    const floor = ev ? window.EmquestEvidence.fallbackText(ev) : deterministicSynthesis(items);
-    if (ev) setSynthText(t.synthEl, t.synthTextEl, floor, ev);
-    else t.synthTextEl.textContent = floor;
-    t.synthTextEl.classList.remove('muted');
-    localSummarize(t, items, floor);
-}
-
-/* Run the on-device model when available + enabled. Streams into the slot,
- * restores the deterministic floor on any failure. Never throws. */
-async function localSummarize(t, items, floor) {
-    const S = window.EmquestSLM;
-    if (!S || t._answered || t._slmRan || !S.enabled()) return;
-    /* Only summarise when there is text to summarise. */
-    if (!evidenceApi(t.evidence) && S.isTextItem && !items.some(S.isTextItem)) return;
-    try { if (!(await S.supported())) return; } catch (_) { return; }
-    t._slmRan = true;
-    const el = t.synthTextEl, badge = t.badgeEl;
-    const setBadge = (txt, cls) => { if (!badge) return; badge.textContent = txt; badge.className = cls; };
-    setBadge(T('local · loading model…'), 'syn-badge-local');
-    let started = false;
-    try {
-        const ev = evidenceApi(t.evidence) ? t.evidence : null;
-        const text = await S.summarize(t.query, items, {
-            evidence: ev || undefined,
-            onProgress: (p) => { if (!started) setBadge(T('local · loading model') + ' ' + Math.round((p || 0) * 100) + '%', 'syn-badge-local'); },
-            onToken: (d) => {
-                if (!started) { started = true; el.textContent = ''; setBadge(T('local · summarising…'), 'syn-badge-local'); }
-                el.textContent += d;
-                if (nearBottom(fluxEl())) scrollFluxToBottom();
-            },
-        });
-        if (text) { setSynthText(t.synthEl, el, text, ev); setBadge(T('local ai'), 'syn-badge-local'); persistSynthesis(t, text); }
-        else { setSynthText(t.synthEl, el, floor, ev); setBadge(T('llm offline'), 'syn-badge-off'); }
-    } catch (e) {
-        console.warn('[emquest] slm', e);
-        setSynthText(t.synthEl, el, floor, evidenceApi(t.evidence) ? t.evidence : null);
-        setBadge(T('llm offline'), 'syn-badge-off');
+    const setBadge = (txt, cls) => { if (t.badgeEl) { t.badgeEl.textContent = txt; t.badgeEl.className = cls; } };
+    if (ev) {
+        setSynthText(t.synthEl, t.synthTextEl, window.EmquestEvidence.summaryText(ev), ev);
+        setBadge(T('from sources'), 'syn-badge-local');
+    } else {
+        t.synthTextEl.textContent = deterministicSynthesis(items);
+        setBadge(T('no summary'), 'syn-badge-off');
     }
+    t.synthTextEl.classList.remove('muted');
 }
 
 async function persistTurn(t) {
@@ -625,7 +601,6 @@ async function persistTurn(t) {
         if (Array.isArray(t.evidence) && t.evidence.length) rec.evidence = t.evidence;
         const bytes = byteLen(rec);
         await cPut('turns', rec);
-        t._savedKey = [currentConvId, seq];   /* so the SLM can patch it later */
         conv.seq = seq + 1; conv.updatedAt = Date.now(); conv.bytes = (conv.bytes || 0) + bytes;
         await cPut('conversations', conv);
         await setUsage((await getUsage()) + bytes);
@@ -633,26 +608,6 @@ async function persistTurn(t) {
         setActiveConv(currentConvId);
         await enforceBudget();
     } catch (e) { console.warn('[emquest] persist failed', e); }
-}
-
-/* Update a saved turn's synthesis once the SLM finishes (it streams in
- * after persistTurn has already stored the deterministic floor). */
-async function persistSynthesis(t, text) {
-    if (!t._savedKey) return;
-    try {
-        const rec = await cGet('turns', t._savedKey);
-        if (!rec) return;
-        const before = byteLen(rec);
-        rec.synthesis = text;
-        await cPut('turns', rec);
-        const delta = byteLen(rec) - before;
-        if (delta) {
-            await setUsage((await getUsage()) + delta);
-            const conv = await cGet('conversations', rec.convId);
-            if (conv) { conv.bytes = Math.max(0, (conv.bytes || 0) + delta); await cPut('conversations', conv); }
-            await updateMemBar();
-        }
-    } catch (e) { console.warn('[emquest] synthesis persist failed', e); }
 }
 
 /* Keep only text + URLs — never image bytes. Thumbnails re-fetch lazily. */
@@ -1372,26 +1327,19 @@ async function openSettings() {
     if (dev)   dev.textContent = MEM_QUOTA
         ? 'Device grants ~' + fmtSize(MEM_QUOTA) + ' to this app (max cap ' + ceilMb + ' MB).'
         : 'Device quota unknown; capped at ' + ceilMb + ' MB.';
-    /* On-device AI toggle — only shown when WebGPU is actually available. */
+    /* On-device voice-input toggle (same key stt.js reads; default on). */
     const slmRow = document.getElementById('set-slm-row');
     const slmBox = document.getElementById('set-slm');
-    const S = window.EmquestSLM;
-    let slmOk = false;
-    try { slmOk = !!(S && await S.supported()); } catch (_) {}
-    if (slmRow) slmRow.hidden = !slmOk;
-    if (slmBox && S) slmBox.checked = S.enabled();
-    /* Language row: prefill current, gate on SLM support. */
+    if (slmRow) slmRow.hidden = false;
+    if (slmBox) { try { slmBox.checked = localStorage.getItem('emquest.slm.enabled') !== '0'; } catch (_) { slmBox.checked = true; } }
+    /* Language row: prefill current. */
     const langInput  = document.getElementById('set-lang');
     const langApply  = document.getElementById('set-lang-apply');
     const langStatus = document.getElementById('set-lang-status');
     if (langInput) langInput.value = (window.EmquestI18n ? window.EmquestI18n.current() : 'en');
-    const slmOn = !!(window.EmquestSLM && window.EmquestSLM.enabled && window.EmquestSLM.enabled());
-    /* Curated languages translate without the SLM, so the row is always usable;
-     * the note only explains that OTHER languages need on-device AI. */
     if (langInput) langInput.disabled = false;
     if (langApply) langApply.disabled = false;
-    if (langStatus) langStatus.textContent = (!slmOk || !slmOn)
-        ? T('Listed languages work offline; others need on-device AI (WebGPU)') : '';
+    if (langStatus) langStatus.textContent = T('Only the listed languages are translated');
     modal.hidden = false;
 }
 function closeSettings() { const m = document.getElementById('settings-modal'); if (m) m.hidden = true; }
@@ -1414,7 +1362,7 @@ function closeSettings() { const m = document.getElementById('settings-modal'); 
         const mb = parseInt((num || range)?.value, 10);
         if (Number.isFinite(mb)) await saveBudget(mb * MB);
         const slmBox = document.getElementById('set-slm');
-        if (slmBox && window.EmquestSLM) window.EmquestSLM.setEnabled(slmBox.checked);
+        if (slmBox) { try { localStorage.setItem('emquest.slm.enabled', slmBox.checked ? '1' : '0'); } catch (_) {} }
         closeSettings();
     });
     document.getElementById('set-auto')?.addEventListener('click', async () => {
@@ -1440,13 +1388,10 @@ function closeSettings() { const m = document.getElementById('settings-modal'); 
         const set = (m) => { if (status) status.textContent = m; };
         if (!window.EmquestI18n) return;
         try {
-            set(T('local · loading model') + ' …');
-            await window.EmquestI18n.setLanguage(val, {
-                onProgress: (p) => set(T('local · loading model') + ' ' + Math.round((p || 0) * 100) + '%'),
-            });
-            set('');
+            await window.EmquestI18n.setLanguage(val);
+            set(T('Only the listed languages are translated'));
             closeSettings();
-        } catch (e) { console.warn('[emquest] i18n', e); set(T('Requires on-device AI (WebGPU)')); }
+        } catch (e) { console.warn('[emquest] i18n', e); }
     });
 })();
 
