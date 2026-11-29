@@ -357,3 +357,58 @@ find_div_infobox_test() ->
     ?assertEqual([<<"Présentation"/utf8>>, <<"Accès et transport"/utf8>>],
                  [maps:get(<<"name">>, S) || S <- maps:get(<<"sections">>, F)]),
     ?assertEqual([1], [maps:get(<<"n">>, S) || S <- maps:get(<<"sources">>, F)]).
+
+%% --- fix round 1 --------------------------------------------------------------
+
+%% Elided particles are stripped: "l'arc" names "arc".
+elision_test() ->
+    ?assertEqual([<<"arc">>, <<"triomphe">>], emquest_facts:topic(<<"l'arc de triomphe">>)),
+    ?assertEqual([<<"arc">>, <<"triomphe">>], emquest_facts:topic(<<"l’arc de triomphe"/utf8>>)),
+    ?assertEqual([<<"ornithorynque">>], emquest_facts:topic(<<"qu'est-ce qu'un ornithorynque">>)),
+    ?assertEqual([<<"ornithorynque">>], emquest_facts:topic(<<"qu'est-ce que l'ornithorynque ?">>)),
+    ?assertEqual([<<"a380">>], emquest_facts:topic(<<"fiche technique de l'A380">>)),
+    ?assertEqual([<<"ornithorynque">>], emquest_facts:topic(<<"c'est quoi un ornithorynque">>)),
+    ?assert(emquest_facts:wanted(<<"l'arc de triomphe">>)),
+    ?assert(emquest_facts:wanted(<<"qu'est-ce qu'un ornithorynque">>)),
+    ?assert(emquest_facts:wanted(<<"fiche technique de l'a380">>)),
+    Json = <<"{\"query\":{\"search\":[{\"title\":\"Arc de triomphe de l'Étoile\"},"
+             "{\"title\":\"Airbus A380\"}]}}"/utf8>>,
+    ?assertEqual({ok, <<"Arc de triomphe de l'Étoile"/utf8>>},
+                 emquest_facts:pick_title(Json, emquest_facts:topic(<<"l'arc de triomphe">>))),
+    ?assertEqual({ok, <<"Airbus A380">>},
+                 emquest_facts:pick_title(Json, emquest_facts:topic(<<"fiche technique de l'a380">>))).
+
+%% Wikidata ids end the string: no trailing newline.
+qid_strict_test() ->
+    Parse = iolist_to_binary(json:encode(#{parse => #{title => <<"Ferrari F40">>, text => ?INFOBOX,
+                                                      properties => #{wikibase_item => <<"Q1\n">>}}})),
+    F0 = fetch(),
+    Self = self(),
+    Fetch = fun(U) ->
+                    case binary:match(U, <<"action=parse">>) of
+                        {_, _} -> {ok, Parse};
+                        nomatch ->
+                            case binary:match(U, <<"wbgetentities">>) of
+                                {_, _} -> Self ! wikidata_fetched, error;
+                                nomatch -> F0(U)
+                            end
+                    end
+            end,
+    {ok, F} = emquest_facts:find(<<"f40">>, opts(Fetch)),
+    ?assertEqual([1], [maps:get(<<"n">>, S) || S <- maps:get(<<"sources">>, F)]),
+    receive wikidata_fetched -> error(fetched) after 0 -> ok end.
+
+%% A malformed Wikidata value drops the Wikidata half, never the infobox.
+malformed_wikidata_test() ->
+    Bad = <<"{\"entities\":{\"Q1\":{\"claims\":{\"P2049\":[{\"mainsnak\":{\"datatype\":\"quantity\","
+            "\"datavalue\":{\"value\":{\"amount\":4358,\"unit\":7}}}}]}}}}">>,
+    F0 = fetch(),
+    Fetch = fun(U) ->
+                    case binary:match(U, <<"props=claims">>) of
+                        {_, _} -> {ok, Bad};
+                        nomatch -> F0(U)
+                    end
+            end,
+    {ok, F} = emquest_facts:find(<<"f40">>, opts(Fetch)),
+    ?assertEqual([1], [maps:get(<<"n">>, S) || S <- maps:get(<<"sources">>, F)]),
+    ?assertEqual(3, length(maps:get(<<"sections">>, F))).

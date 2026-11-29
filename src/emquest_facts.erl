@@ -80,9 +80,15 @@ topic(Question) ->
 
 %% The words of Q that are not stopwords, lowercased.
 content_words(Q) ->
-    Words = re:split(string:lowercase(Q), "[^\\p{L}\\p{N}'-]+", [unicode, {return, binary}, trim]),
+    Lower = binary:replace(string:lowercase(Q), <<"’"/utf8>>, <<"'">>, [global]),
+    Words = [unelide(W) || W <- re:split(Lower, "[^\\p{L}\\p{N}'-]+", [unicode, {return, binary}, trim])],
     Stop = stopwords(),
     [W || W <- Words, W =/= <<>>, not lists:member(W, Stop)].
+
+%% "l'arc" -> "arc": a leading elided particle is no part of the word.
+unelide(W) ->
+    re:replace(W, "^(?:l|d|j|m|n|s|t|c|qu|jusqu|lorsqu|puisqu)'(?=.)", "",
+               [unicode, {return, binary}]).
 
 stopwords() ->
     [unicode:characters_to_binary(W) || W <- string:lexemes(
@@ -176,10 +182,16 @@ first_source(R = #{values := Vs}) -> R#{values := [V#{sources := [1]} || V <- Vs
 %% {ok, Qid, [{Label, [Text]}]}: the item's facts, labelled in French (else
 %% English), facts without a label left out.
 wikidata(Parse, Fetch) ->
+    %% a malformed value drops the Wikidata half, never the infobox
+    try wikidata_facts(Parse, Fetch)
+    catch _:_ -> none
+    end.
+
+wikidata_facts(Parse, Fetch) ->
     Api = wikidata_api(),
     maybe
         #{<<"properties">> := #{<<"wikibase_item">> := Qid}} ?= Parse,
-        true ?= is_binary(Qid) andalso re:run(Qid, "^Q[0-9]+$") =/= nomatch,
+        true ?= is_binary(Qid) andalso re:run(Qid, "^Q[0-9]+\\z") =/= nomatch,
         {ok, ClaimsJson} ?= Fetch(<<Api/binary, "?action=wbgetentities&props=claims&format=json&ids=",
                                     Qid/binary>>),
         Claims = parse_wikidata(ClaimsJson),
