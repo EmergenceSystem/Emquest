@@ -54,8 +54,10 @@ start_with(Fun) ->
 %% @doc Wait until Deadline (erlang:monotonic_time(millisecond)); `[]' on
 %% timeout, where the worker is killed. The alias is dropped afterwards, so
 %% a late answer is discarded and no message stays in the mailbox.
--spec await(handle() | disabled, integer()) -> [emquest_evidence:cand()].
+%% `{done, Cands}' (already awaited by the caller) answers itself.
+-spec await(handle() | disabled | {done, [emquest_evidence:cand()]}, integer()) -> [emquest_evidence:cand()].
 await(disabled, _Deadline) -> [];
+await({done, Cands}, _Deadline) -> Cands;
 await({Ref, Pid}, Deadline) ->
     Wait = erlang:max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive

@@ -306,23 +306,33 @@ handle_query(RawBody, Req0) ->
 %% @end
 -spec run_pipeline(binary(), cowboy_req:req()) -> ok.
 run_pipeline(Query, Req) ->
-    %% Wikipedia fetch runs in the background from the very start.
-    Wiki = emquest_wiki:start(Query),
-    Deadline = erlang:monotonic_time(millisecond)
-                   + emconf:get_int("evidence", "wiki_timeout_ms", 3000),
     case (catch em_cache:get_from_cache(Query)) of
         {ok, Cached} when is_list(Cached), Cached =/= [] ->
             logger:notice("[emquest] cache hit: ~ts (~p items)",
                           [Query, length(Cached)]),
             sse(Req, status, <<"Cached results">>),
             replay_cached(Cached, Req),
-            send_evidence(Query, Cached, Wiki, Deadline, Req),
+            %% Wikipedia is started lazily, only if the evidence must be rebuilt.
+            send_evidence(Query, Cached, lazy, Req),
             cowboy_req:stream_body(<<>>, fin, Req);
         _ ->
-            run_pipeline_full(Query, Req, Wiki, Deadline)
+            run_pipeline_full(Query, Req)
     end.
 
-run_pipeline_full(Query, Req, Wiki, Deadline) ->
+%% @private Start the Wikipedia fetch (`disabled' when evidence is off);
+%% returns the handle and the deadline the evidence is awaited until.
+start_wiki(Query) ->
+    case emconf:get_bool("evidence", "enabled", true) of
+        false -> {disabled, 0};
+        true ->
+            {emquest_wiki:start(Query),
+             erlang:monotonic_time(millisecond)
+                 + emconf:get_int("evidence", "wiki_timeout_ms", 3000)}
+    end.
+
+run_pipeline_full(Query, Req) ->
+    %% Wikipedia fetch runs in the background from the very start.
+    Wiki = start_wiki(Query),
     logger:notice("[emquest] query: ~ts", [Query]),
 
     %% Step 1 — expand query into sub-queries (HF topics ->
@@ -422,30 +432,38 @@ run_pipeline_full(Query, Req, Wiki, Deadline) ->
     FinalSids2 = apply_mmr(FinalSids, maps:get(embeddings, CtxRerank, #{})),
     sse_reorder(Req, FinalSids2, FinalScores),
     maybe_cache(Query, FinalSids2, ItemsBySid),
-    send_evidence(Query,
-                  ranked_items(FinalSids2, ItemsBySid),
-                  Wiki, Deadline, Req),
+    send_evidence(Query, ranked_items(FinalSids2, ItemsBySid), Wiki, Req),
 
     cowboy_req:stream_body(<<>>, fin, Req).
 
 %% @private
 %% @doc Send the `evidence' event: cached entries when present, else built
-%% from Items + Wikipedia (and cached when non-empty). Never raises.
-send_evidence(Query, Items, Wiki, Deadline, Req) ->
-    Entries = try evidence_entries(Query, Items, Wiki, Deadline)
-              catch _:_ -> []
-              end,
-    sse_evidence(Req, Entries).
+%% from Items + Wikipedia (and cached when it is worth keeping). `Wiki' is
+%% `{Handle, Deadline}' from `start_wiki/1', or `lazy' (started only on a
+%% cache miss). Never raises: an error here must not break the stream.
+send_evidence(Query, Items, Wiki, Req) ->
+    try
+        sse_evidence(Req, evidence_entries(Query, Items, Wiki))
+    catch _:_ -> ok
+    end.
 
-evidence_entries(Query, Items, Wiki, Deadline) ->
+evidence_entries(Query, Items, Wiki0) ->
     Key = <<"evidence:", Query/binary>>,
     case (catch em_cache:get_from_cache(Key)) of
         {ok, Cached} when is_list(Cached), Cached =/= [] ->
             Cached;
         _ ->
+            {Handle, Deadline} = case Wiki0 of
+                                     lazy -> start_wiki(Query);
+                                     W -> W
+                                 end,
+            WikiCands = emquest_wiki:await(Handle, Deadline),
             Json = emquest_evidence:to_json(
-                       emquest_evidence:build(Query, Items, Wiki, Deadline)),
-            Json =/= [] andalso (catch em_cache:put_in_cache(Key, Json, 600)),
+                       emquest_evidence:build(Query, Items, {done, WikiCands}, Deadline)),
+            %% Not cached when Wikipedia was expected but gave nothing
+            %% (timeout or failure): a retry may do better.
+            Worth = Json =/= [] andalso (Handle =:= disabled orelse WikiCands =/= []),
+            Worth andalso (catch em_cache:put_in_cache(Key, Json, 600)),
             Json
     end.
 

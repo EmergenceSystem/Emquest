@@ -4,12 +4,14 @@
 -export([all/0, init_per_suite/1, end_per_suite/1,
          init_per_testcase/2, end_per_testcase/2]).
 -export([evidence_after_reorder/1, evidence_on_slow_wiki/1,
-         evidence_on_cached_replay/1, evidence_from_raw_items/1]).
+         evidence_on_cached_replay/1, evidence_from_raw_items/1,
+         cached_evidence_skips_wiki/1, empty_wiki_not_cached/1]).
 
 -define(QPORT, 19621).
 -define(WPORT, 19622).
 
-all() -> [evidence_after_reorder, evidence_on_slow_wiki, evidence_on_cached_replay, evidence_from_raw_items].
+all() -> [evidence_after_reorder, evidence_on_slow_wiki, evidence_on_cached_replay, evidence_from_raw_items,
+       cached_evidence_skips_wiki, empty_wiki_not_cached].
 
 init_per_suite(Config) ->
     application:ensure_all_started(cowboy),
@@ -108,3 +110,45 @@ evidence_from_raw_items(_Config) ->
     true = lists:any(fun(#{url := U}) -> U =:= <<"http://example.com/eiffel">> end,
                      Entries),
     ok.
+
+%% Query and evidence both cached: the stream must not wait on Wikipedia.
+cached_evidence_skips_wiki(_Config) ->
+    application:set_env(emquest, mock_wiki_slow, true),
+    Q = unique(<<"tour eiffel evcached ">>),
+    Items = [#{<<"url">> => <<"http://example.com/eiffel">>,
+               <<"label">> => <<"Tour Eiffel">>,
+               <<"value">> => <<"La tour Eiffel mesure 324 metres de hauteur au total.">>}],
+    Ev = [#{<<"n">> => 1, <<"text">> => <<"cached sentence">>, <<"url">> => <<"http://example.com/x">>,
+            <<"title">> => <<"T">>, <<"source">> => <<"example.com">>}],
+    case catch em_cache:put_in_cache(Q, Items, 60) of
+        {'EXIT', _} -> {skip, no_cache};
+        _ ->
+            em_cache:put_in_cache(<<"evidence:", Q/binary>>, Ev, 60),
+            T0 = erlang:monotonic_time(millisecond),
+            Resp = post(Q),
+            true = erlang:monotonic_time(millisecond) - T0 < 2000,
+            {match, _} = re:run(Resp, <<"cached sentence">>),
+            ok
+    end.
+
+%% Wikipedia expected but timed out: the (partial) evidence is not cached.
+empty_wiki_not_cached(_Config) ->
+    application:set_env(emquest, mock_wiki_slow, true),
+    Q = unique(<<"tour eiffel nowiki ">>),
+    Items = [#{<<"url">> => <<"http://example.com/eiffel">>,
+               <<"label">> => <<"Tour Eiffel">>,
+               <<"value">> => <<"La tour Eiffel mesure 324 metres de hauteur au total.">>}],
+    case catch em_cache:put_in_cache(Q, Items, 60) of
+        {'EXIT', _} -> {skip, no_cache};
+        _ ->
+            Resp = post(Q),
+            {match, _} = re:run(Resp, <<"324">>),
+            false = is_cached(<<"evidence:", Q/binary>>),
+            ok
+    end.
+
+is_cached(Key) ->
+    case catch em_cache:get_from_cache(Key) of
+        {ok, L} when is_list(L), L =/= [] -> true;
+        _ -> false
+    end.
