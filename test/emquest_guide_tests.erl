@@ -1,0 +1,361 @@
+-module(emquest_guide_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+-define(MARMITON, <<"https://www.marmiton.org/recettes/recherche.aspx?aqt=">>).
+-define(G750, <<"https://www.750g.com/recherche/?q=">>).
+
+now_ms() -> erlang:monotonic_time(millisecond).
+
+%% --- which questions --------------------------------------------------------
+
+kind_test() ->
+    [?assert(emquest_guide:is_recipe(Q))
+     || Q <- [<<"recette tarte aux fraises">>, <<"Recettes de crêpes"/utf8>>,
+              <<"comment on fait une pâte à crêpes ?"/utf8>>,
+              <<"comment préparer un bœuf bourguignon"/utf8>>,
+              <<"comment faire des gaufres">>]],
+    [?assertNot(emquest_guide:is_recipe(Q))
+     || Q <- [<<"histoire de la tarte tatin">>, <<"comment fonctionne un moteur électrique ?"/utf8>>,
+              <<"comment s'appelle le président du Brésil ?"/utf8>>,
+              <<"comment est mort Napoléon ?"/utf8>>, <<"comment ça marche ?"/utf8>>,
+              <<"qui a écrit Le Petit Prince ?"/utf8>>, <<"la recetteuse du club">>,
+              <<"comment monter un PC">>, <<"tuto soudure étain"/utf8>>]].
+
+not_recipe_test() ->
+    ?assertEqual(false, emquest_guide:is_recipe(<<"tour eiffel">>)),
+    ?assertEqual(false, emquest_guide:is_recipe(<<"comment fonctionne un moteur">>)),
+    ?assertEqual(disabled, emquest_guide:start(<<"tour eiffel">>)),
+    ?assertEqual(none, emquest_guide:await(disabled, now_ms() + 1000)),
+    %% no fetch at all for a non-recipe question
+    Self = self(),
+    Fetch = fun(U) -> Self ! {fetched, U}, error end,
+    ?assertEqual(none, emquest_guide:find(<<"tour eiffel">>,
+                                          #{fetch => Fetch, deadline => now_ms() + 500})),
+    receive {fetched, _} -> error(fetched) after 0 -> ok end.
+
+topic_test() ->
+    ?assertEqual(<<"tarte fraises">>, emquest_guide:topic(<<"recette tarte aux fraises">>)),
+    ?assertEqual(<<"crêpes"/utf8>>, emquest_guide:topic(<<"comment faire des crêpes ?"/utf8>>)),
+    ?assertEqual(none, emquest_guide:topic(<<"et la recette ?">>)).
+
+%% --- search results ---------------------------------------------------------
+
+parse_marmiton_test() ->
+    Html = <<"<a href=\"/recettes/recette_the-tarte-aux-fraises_22726.aspx\">a</a>"
+             "<a href=\"/recettes/recette_the-tarte-aux-fraises_22726.aspx\">again</a>"
+             "<a href=\"https://www.marmiton.org/recettes/recette_tarte-nuage_83823.aspx\">b</a>"
+             "<a href=\"/recettes/index/categorie/tarte/\">category</a>">>,
+    ?assertEqual([<<"https://www.marmiton.org/recettes/recette_the-tarte-aux-fraises_22726.aspx">>,
+                  <<"https://www.marmiton.org/recettes/recette_tarte-nuage_83823.aspx">>],
+                 emquest_guide:parse_marmiton(Html)),
+    ?assertEqual([], emquest_guide:parse_marmiton(<<"<html></html>">>)).
+
+parse_750g_test() ->
+    Html = <<"<a href=\"https://www.750g.com/tarte-aux-fraises-r74192.htm\">a</a>"
+             "<a href=\"https://www.750g.com/recettes_desserts.htm\">rubrique</a>"
+             "<a href=\"https://www.750g.com/tartelettes-r25087.htm\">b</a>">>,
+    ?assertEqual([<<"https://www.750g.com/tarte-aux-fraises-r74192.htm">>,
+                  <<"https://www.750g.com/tartelettes-r25087.htm">>],
+                 emquest_guide:parse_750g(Html)).
+
+%% --- schema.org Recipe ------------------------------------------------------
+
+-define(URL, <<"https://www.marmiton.org/recettes/recette_x_1.aspx">>).
+
+page(Json) ->
+    <<"<html><head><script type=\"application/ld+json\">{broken</script>"
+      "<script type=\"application/ld+json\">", Json/binary, "</script></head></html>">>.
+
+%% Steps as HowToStep objects (a name repeating the text is no title), text
+%% with HTML and entities.
+parse_recipe_test() ->
+    Html = page(<<"{\"@context\":\"https://schema.org\",\"@type\":\"Recipe\","
+                  "\"name\":\"Tarte aux fraises\",\"recipeYield\":\"6 personnes\","
+                  "\"totalTime\":\"PT1H30M\",\"prepTime\":\"PT20M\",\"cookTime\":\"PT25M\","
+                  "\"recipeIngredient\":[\"250 g de farine\",\"500 g de fraises\"],"
+                  "\"recipeInstructions\":[{\"@type\":\"HowToStep\",\"name\":\"Pr&eacute;chauffer le four\","
+                  "\"text\":\"Pr&eacute;chauffer le four &agrave; 180&deg;C.\"},"
+                  "{\"@type\":\"HowToStep\",\"text\":\"<p>Cuire la p&acirc;te   &amp; laisser\\nrefroidir.</p>\"}]}">>),
+    ?assertEqual({ok, #{<<"kind">> => <<"recipe">>, <<"name">> => <<"Tarte aux fraises">>,
+                        <<"ingredients">> => [<<"250 g de farine">>, <<"500 g de fraises">>],
+                        <<"steps">> => [#{<<"text">> => <<"Préchauffer le four à 180°C."/utf8>>},
+                                        #{<<"text">> => <<"Cuire la pâte & laisser refroidir."/utf8>>}],
+                        <<"yield">> => <<"6 personnes">>,
+                        <<"total_time">> => <<"1 h 30 min">>,
+                        <<"prep_time">> => <<"20 min">>,
+                        <<"cook_time">> => <<"25 min">>,
+                        <<"url">> => ?URL, <<"site">> => <<"www.marmiton.org">>}},
+                 emquest_guide:parse_recipe(Html, ?URL)).
+
+%% In an @graph, sections of steps, a numeric yield, a list @type.
+parse_recipe_graph_sections_test() ->
+    Html = page(<<"{\"@context\":\"https://schema.org\",\"@graph\":[{\"@type\":\"WebPage\"},"
+                  "{\"@type\":[\"Recipe\"],\"name\":\"Cr&ecirc;pes\",\"recipeYield\":4,"
+                  "\"recipeIngredient\":[\"farine\"],"
+                  "\"recipeInstructions\":[{\"@type\":\"HowToSection\",\"name\":\"P&acirc;te\","
+                  "\"itemListElement\":[{\"@type\":\"HowToStep\",\"text\":\"M&eacute;langer.\"},"
+                  "{\"@type\":\"HowToStep\",\"text\":\"Reposer 1 h.\"}]}]}]}">>),
+    {ok, R} = emquest_guide:parse_recipe(Html, ?URL),
+    ?assertEqual(<<"Crêpes"/utf8>>, maps:get(<<"name">>, R)),
+    Steps = [#{<<"text">> => <<"Mélanger."/utf8>>}, #{<<"text">> => <<"Reposer 1 h.">>}],
+    ?assertEqual(Steps, maps:get(<<"steps">>, R)),
+    ?assertEqual([#{<<"name">> => <<"Pâte"/utf8>>, <<"steps">> => Steps}], maps:get(<<"sections">>, R)),
+    ?assertEqual(<<"4">>, maps:get(<<"yield">>, R)),
+    ?assertNot(maps:is_key(<<"total_time">>, R)).
+
+%% Steps as one text (lines), in a top-level list of objects; yield as a list.
+parse_recipe_text_steps_test() ->
+    Html = page(<<"[{\"@type\":\"Organization\"},{\"@type\":\"Recipe\",\"name\":\"Gaufres\","
+                  "\"recipeYield\":[\"8\",\"8 gaufres\"],\"recipeIngredient\":[\"lait\"],"
+                  "\"recipeInstructions\":\"M&eacute;langer.\\n\\nCuire.\"}]">>),
+    {ok, R} = emquest_guide:parse_recipe(Html, ?URL),
+    ?assertEqual([#{<<"text">> => <<"Mélanger."/utf8>>}, #{<<"text">> => <<"Cuire.">>}],
+                 maps:get(<<"steps">>, R)),
+    ?assertEqual(<<"8 gaufres">>, maps:get(<<"yield">>, R)).
+
+%% A site cutting its sentences into steps (Marmiton's ratatouille): a step
+%% starting in lowercase continues the one before.
+parse_recipe_fragments_test() ->
+    Html = page(<<"{\"@type\":\"Recipe\",\"name\":\"Ratatouille\",\"recipeIngredient\":[\"tomates\"],"
+                  "\"recipeInstructions\":[{\"@type\":\"HowToStep\",\"text\":\"Coupez les tomates en quartiers,\"},"
+                  "{\"@type\":\"HowToStep\",\"text\":\"les aubergines en rondelles.\"},"
+                  "{\"@type\":\"HowToStep\",\"text\":\"Emincez les poivrons\"},"
+                  "{\"@type\":\"HowToStep\",\"text\":\"et l'oignon en rouelles.\"},"
+                  "{\"@type\":\"HowToStep\",\"text\":\"Salez.\"}]}">>),
+    {ok, R} = emquest_guide:parse_recipe(Html, ?URL),
+    ?assertEqual([#{<<"text">> => <<"Coupez les tomates en quartiers, les aubergines en rondelles.">>},
+                  #{<<"text">> => <<"Emincez les poivrons et l'oignon en rouelles.">>},
+                  #{<<"text">> => <<"Salez.">>}],
+                 maps:get(<<"steps">>, R)).
+
+%% A recipe needs ingredients and steps.
+parse_recipe_incomplete_or_none_test() ->
+    ?assertEqual(none, emquest_guide:parse_recipe(page(<<"{\"@type\":\"Recipe\",\"name\":\"x\","
+                                                          "\"recipeIngredient\":[\"a\"]}">>), ?URL)),
+    ?assertEqual(none, emquest_guide:parse_recipe(page(<<"{\"@type\":\"Article\"}">>), ?URL)),
+    ?assertEqual(none, emquest_guide:parse_recipe(<<"<html></html>">>, ?URL)).
+
+%% Malformed JSON-LD never crashes: another block is used, or none.
+bad_jsonld_test() ->
+    Valid = <<"{\"@type\":\"Recipe\",\"name\":\"Gaufres\",\"recipeIngredient\":[\"lait\"],"
+              "\"recipeInstructions\":\"Cuire.\"}">>,
+    Html = <<"<script type=\"application/ld+json\">{not json</script>"
+             "<script type=\"application/ld+json\">", Valid/binary, "</script>">>,
+    ?assertMatch({ok, #{<<"name">> := <<"Gaufres">>}}, emquest_guide:parse_recipe(Html, ?URL)),
+    Bad = <<"<script type=\"application/ld+json\">{not json</script>">>,
+    ?assertEqual(none, emquest_guide:parse_recipe(Bad, ?URL)),
+    ?assertEqual(none, emquest_guide:parse_recipe(<<"<script type=\"application/ld+json\">",
+                                                    "\"just a string\"</script>">>, ?URL)).
+
+%% Text with markup keeps its characters: escaping is the renderer's job.
+parse_recipe_markup_text_test() ->
+    Html = page(<<"{\"@type\":\"Recipe\",\"name\":\"A &quot;B&quot;\",\"recipeIngredient\":[\"x &lt;i&gt;\"],"
+                  "\"recipeInstructions\":\"Cuire &quot;bien&quot;.\"}">>),
+    {ok, R} = emquest_guide:parse_recipe(Html, ?URL),
+    ?assertEqual(<<"A \"B\"">>, maps:get(<<"name">>, R)),
+    ?assertEqual([<<"x <i>">>], maps:get(<<"ingredients">>, R)).
+
+duration_test() ->
+    ?assertEqual(<<"1 h 30 min">>, emquest_guide:duration(<<"PT1H30M">>)),
+    ?assertEqual(<<"45 min">>, emquest_guide:duration(<<"PT45M">>)),
+    ?assertEqual(<<"2 h">>, emquest_guide:duration(<<"PT2H">>)),
+    ?assertEqual(<<"1 j 2 h">>, emquest_guide:duration(<<"P1DT2H">>)),
+    ?assertEqual(undefined, emquest_guide:duration(<<"PT0M">>)),
+    ?assertEqual(undefined, emquest_guide:duration(<<"bientôt"/utf8>>)).
+
+%% --- relevance --------------------------------------------------------------
+
+relevant_test() ->
+    C = fun(Name, Url) -> #{<<"name">> => Name, <<"url">> => Url} end,
+    T = <<"tarte fraises">>,
+    ?assert(emquest_guide:relevant(C(<<"'The' tarte aux fraises : la meilleure recette">>,
+                                     <<"https://x.fr/1">>), T)),
+    ?assertNot(emquest_guide:relevant(C(<<"Tarte au citron meringuée"/utf8>>, <<"https://x.fr/2">>), T)),
+    %% the address counts too
+    ?assert(emquest_guide:relevant(C(<<"La meilleure de toutes">>,
+                                     <<"https://x.fr/tarte-aux-fraises-r1.htm">>), T)),
+    %% ligatures and accents
+    ?assert(emquest_guide:relevant(C(<<"Boeuf bourguignon">>, <<"https://x.fr/b">>),
+                                   emquest_guide:topic(<<"recette bœuf bourguignon"/utf8>>))),
+    %% 4 subject words or more: one may be missing
+    ?assert(emquest_guide:relevant(C(<<"Gateau chocolat noisettes">>, <<"https://x.fr/g">>),
+                                   <<"gateau chocolat noisettes amandes">>)),
+    ?assertNot(emquest_guide:relevant(C(<<"Gateau chocolat">>, <<"https://x.fr/g">>),
+                                      <<"gateau chocolat noisettes amandes">>)),
+    %% no subject: any
+    ?assert(emquest_guide:relevant(C(<<"Tout">>, <<"https://x.fr/t">>), none)).
+
+%% --- finding one ------------------------------------------------------------
+
+recipe_page(Name) ->
+    page(<<"{\"@type\":\"Recipe\",\"name\":\"", Name/binary, "\",\"recipeIngredient\":[\"a\"],"
+           "\"recipeInstructions\":\"Faire.\"}">>).
+
+marmiton_links(Paths) ->
+    iolist_to_binary([["<a href=\"/recettes/recette_", P, ".aspx\">x</a>"] || P <- Paths]).
+
+g750_links(Paths) ->
+    iolist_to_binary([["<a href=\"https://www.750g.com/", P, ".htm\">x</a>"] || P <- Paths]).
+
+%% The first result in result order (Marmiton's) wins, even when a later page
+%% answers first; the sites are searched with the subject words.
+find_test() ->
+    Self = self(),
+    Fetch = fun(<<"https://www.marmiton.org/recettes/recherche.aspx?aqt=", Q/binary>>) ->
+                    Self ! {marmiton, Q}, {ok, marmiton_links([<<"tarte-aux-fraises_1">>])};
+               (<<"https://www.750g.com/recherche/?q=", Q/binary>>) ->
+                    Self ! {g750, Q}, {ok, g750_links([<<"tarte-aux-fraises-r1">>])};
+               (<<"https://www.marmiton.org/recettes/recette_", _/binary>>) ->
+                    timer:sleep(50), {ok, recipe_page(<<"Tarte aux fraises M">>)};
+               (<<"https://www.750g.com/", _/binary>>) -> {ok, recipe_page(<<"Tarte aux fraises G">>)};
+               (_) -> error
+            end,
+    {ok, R} = emquest_guide:find(<<"recette tarte aux fraises">>,
+                                 #{fetch => Fetch, deadline => now_ms() + 2000}),
+    ?assertEqual(<<"Tarte aux fraises M">>, maps:get(<<"name">>, R)),
+    ?assertEqual(<<"https://www.marmiton.org/recettes/recette_tarte-aux-fraises_1.aspx">>,
+                 maps:get(<<"url">>, R)),
+    ?assertEqual(<<"www.marmiton.org">>, maps:get(<<"site">>, R)),
+    ?assertEqual(<<"recipe">>, maps:get(<<"kind">>, R)),
+    receive {marmiton, Q} -> ?assertEqual(<<"tarte%20fraises">>, Q)
+    after 0 -> error(no_marmiton)
+    end,
+    receive {g750, Q2} -> ?assertEqual(<<"tarte%20fraises">>, Q2)
+    after 500 -> error(no_750g)
+    end.
+
+%% A page without a recipe, failing, or about another subject is skipped.
+find_skips_pages_test() ->
+    Fetch = fun(<<"https://www.marmiton.org/recettes/recherche.aspx?aqt=", _/binary>>) ->
+                    {ok, marmiton_links([<<"a_1">>, <<"b_2">>, <<"c_3">>])};
+               (<<"https://www.750g.com/recherche/?q=", _/binary>>) -> error;
+               (<<"https://www.marmiton.org/recettes/recette_a_1.aspx">>) -> {ok, <<"<html>no recipe</html>">>};
+               (<<"https://www.marmiton.org/recettes/recette_b_2.aspx">>) -> error;
+               (<<"https://www.marmiton.org/recettes/recette_c_3.aspx">>) ->
+                    {ok, recipe_page(<<"Tarte aux fraises">>)}
+            end,
+    ?assertMatch({ok, #{<<"name">> := <<"Tarte aux fraises">>}},
+                 emquest_guide:find(<<"recette tarte aux fraises">>,
+                                    #{fetch => Fetch, deadline => now_ms() + 2000})).
+
+%% "Tarte au citron" listed first is not a "tarte aux fraises".
+off_subject_test() ->
+    Fetch = fun(<<"https://www.marmiton.org/recettes/recherche.aspx?aqt=", _/binary>>) ->
+                    {ok, marmiton_links([<<"tarte-au-citron_1">>, <<"tarte-aux-fraises_2">>])};
+               (<<"https://www.750g.com/recherche/?q=", _/binary>>) -> {ok, <<>>};
+               (<<"https://www.marmiton.org/recettes/recette_tarte-au-citron_1.aspx">>) ->
+                    {ok, recipe_page(<<"Tarte au citron">>)};
+               (<<"https://www.marmiton.org/recettes/recette_tarte-aux-fraises_2.aspx">>) ->
+                    {ok, recipe_page(<<"Tarte aux fraises">>)}
+            end,
+    ?assertMatch({ok, #{<<"name">> := <<"Tarte aux fraises">>}},
+                 emquest_guide:find(<<"recette tarte aux fraises">>,
+                                    #{fetch => Fetch, deadline => now_ms() + 2000})).
+
+find_none_test() ->
+    NoSite = fun(_) -> error end,
+    ?assertEqual(none, emquest_guide:find(<<"recette tarte">>,
+                                          #{fetch => NoSite, deadline => now_ms() + 500})),
+    Empty = fun(_) -> {ok, <<"<html></html>">>} end,
+    ?assertEqual(none, emquest_guide:find(<<"recette tarte">>,
+                                          #{fetch => Empty, deadline => now_ms() + 500})),
+    Raises = fun(_) -> error(boom) end,
+    ?assertEqual(none, emquest_guide:find(<<"recette tarte">>,
+                                          #{fetch => Raises, deadline => now_ms() + 500})).
+
+%% Pages too slow for the deadline do not hold the answer back.
+find_deadline_test() ->
+    Slow = fun(<<"https://www.marmiton.org/recettes/recherche.aspx?aqt=", _/binary>>) ->
+                   {ok, marmiton_links([<<"tarte_1">>])};
+              (_) -> timer:sleep(3000), {ok, recipe_page(<<"tarte">>)}
+           end,
+    T0 = now_ms(),
+    ?assertEqual(none, emquest_guide:find(<<"recette tarte">>,
+                                          #{fetch => Slow, deadline => T0 + 300})),
+    ?assert(now_ms() - T0 < 600).
+
+%% Marmiton slower than the deadline, 750g answering: 750g's card, and the
+%% caller gets it before its own deadline passes.
+site_slow_test() ->
+    Fetch = fun(<<"https://www.marmiton.org/", _/binary>>) -> timer:sleep(5000), error;
+               (<<"https://www.750g.com/recherche/?q=", _/binary>>) ->
+                    {ok, g750_links([<<"tarte-aux-fraises-r1">>])};
+               (<<"https://www.750g.com/", _/binary>>) -> {ok, recipe_page(<<"Tarte aux fraises G">>)}
+            end,
+    T0 = now_ms(),
+    Deadline = T0 + 1000,
+    H = emquest_guide:start_with(fun() ->
+                                     emquest_guide:find(<<"recette tarte aux fraises">>,
+                                                        #{fetch => Fetch, deadline => Deadline})
+                                 end),
+    R = emquest_guide:await(H, Deadline),
+    ?assert(now_ms() - T0 < 1300),
+    ?assertMatch({ok, #{<<"name">> := <<"Tarte aux fraises G">>, <<"site">> := <<"www.750g.com">>}}, R),
+    receive M -> error({stray, M}) after 0 -> ok end.
+
+%% Both sites slow: no card, and await returns by its deadline.
+both_slow_test() ->
+    Fetch = fun(_) -> timer:sleep(5000), error end,
+    T0 = now_ms(),
+    Deadline = T0 + 400,
+    H = emquest_guide:start_with(fun() ->
+                                     emquest_guide:find(<<"recette tarte">>,
+                                                        #{fetch => Fetch, deadline => Deadline})
+                                 end),
+    ?assertEqual(none, emquest_guide:await(H, Deadline)),
+    ?assert(now_ms() - T0 < 700).
+
+%% A worker that is stuck is killed at the deadline, and nothing arrives late.
+await_kills_worker_test() ->
+    {_, Pid} = H = emquest_guide:start_with(fun() -> timer:sleep(5000), none end),
+    ?assertEqual(none, emquest_guide:await(H, now_ms() + 100)),
+    timer:sleep(20),
+    ?assertNot(is_process_alive(Pid)),
+    receive M -> error({stray, M}) after 0 -> ok end.
+
+await_result_test() ->
+    Card = #{<<"name">> => <<"x">>},
+    H = emquest_guide:start_with(fun() -> {ok, Card} end),
+    ?assertEqual({ok, Card}, emquest_guide:await(H, now_ms() + 1000)),
+    H2 = emquest_guide:start_with(fun() -> error(boom) end),
+    ?assertEqual(none, emquest_guide:await(H2, now_ms() + 1000)).
+
+%% --- fetch allow-list -------------------------------------------------------
+
+allow_list_test() ->
+    %% default bases: https on the two sites, www. optional
+    ?assert(emquest_guide:allowed(<<"https://www.marmiton.org/recettes/recette_x_1.aspx">>)),
+    ?assert(emquest_guide:allowed(<<"https://marmiton.org/recettes/recette_x_1.aspx">>)),
+    ?assert(emquest_guide:allowed(<<"https://www.750g.com/x-r1.htm">>)),
+    ?assertNot(emquest_guide:allowed(<<"http://www.marmiton.org/recettes/recette_x_1.aspx">>)),
+    ?assertNot(emquest_guide:allowed(<<"https://evil.example/recettes/recette_x_1.aspx">>)),
+    ?assertNot(emquest_guide:allowed(<<"https://www.marmiton.org.evil.example/x">>)),
+    ?assertNot(emquest_guide:allowed(<<"https://www.marmiton.org@evil.example/x">>)),
+    ?assertNot(emquest_guide:allowed(<<"https://www.marmiton.org:8443/x">>)),
+    ?assertNot(emquest_guide:allowed(<<"ftp://www.marmiton.org/x">>)),
+    ?assertNot(emquest_guide:allowed(<<"/recettes/relative">>)),
+    ?assertNot(emquest_guide:allowed(<<"not a url">>)),
+    %% a redirect target is checked like any url
+    Redirect = uri_string:resolve(<<"//evil.example/x">>, <<"https://www.marmiton.org/a">>),
+    ?assertNot(emquest_guide:allowed(Redirect)),
+    ?assert(emquest_guide:allowed(uri_string:resolve(<<"/b">>, <<"https://www.marmiton.org/a">>))).
+
+%% Tests point the bases at a local mock: http then allowed, on that host only.
+allow_list_mock_test() ->
+    With = fun(Body) ->
+               application:set_env(emquest, guide_marmiton_url, "http://localhost:9999/search?aqt="),
+               application:set_env(emquest, guide_750g_url, "http://localhost:9999/s?q="),
+               try Body() after
+                   application:unset_env(emquest, guide_marmiton_url),
+                   application:unset_env(emquest, guide_750g_url)
+               end
+           end,
+    With(fun() ->
+             ?assert(emquest_guide:allowed(<<"http://localhost:9999/recettes/recette_x_1.aspx">>)),
+             ?assertNot(emquest_guide:allowed(<<"http://localhost:9998/x">>)),
+             ?assertNot(emquest_guide:allowed(<<"https://localhost:9999/x">>)),
+             ?assertNot(emquest_guide:allowed(<<"https://www.marmiton.org/x">>)),
+             ?assertEqual([<<"http://localhost:9999/recettes/recette_a_1.aspx">>],
+                          emquest_guide:parse_marmiton(<<"<a href=\"/recettes/recette_a_1.aspx\">a</a>">>))
+         end),
+    ?assertNot(emquest_guide:allowed(<<"http://localhost:9999/x">>)).
