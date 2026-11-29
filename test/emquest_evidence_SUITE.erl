@@ -4,12 +4,12 @@
 -export([all/0, init_per_suite/1, end_per_suite/1,
          init_per_testcase/2, end_per_testcase/2]).
 -export([evidence_after_reorder/1, evidence_on_slow_wiki/1,
-         evidence_on_cached_replay/1]).
+         evidence_on_cached_replay/1, evidence_from_raw_items/1]).
 
 -define(QPORT, 19621).
 -define(WPORT, 19622).
 
-all() -> [evidence_after_reorder, evidence_on_slow_wiki, evidence_on_cached_replay].
+all() -> [evidence_after_reorder, evidence_on_slow_wiki, evidence_on_cached_replay, evidence_from_raw_items].
 
 init_per_suite(Config) ->
     application:ensure_all_started(cowboy),
@@ -92,4 +92,18 @@ cached_case(Q) ->
     E = last_pos(Resp, <<"\"type\":\"evidence\"">>),
     true = is_integer(R),
     true = is_integer(E) andalso E > R,
+    ok.
+
+%% Raw disco items nest their text under `properties'; the live path must
+%% rank the normalised items so evidence keeps the item-derived candidates.
+evidence_from_raw_items(_Config) ->
+    Raw = #{0 => #{<<"properties">> =>
+                       #{<<"url">> => <<"http://example.com/eiffel">>,
+                         <<"title">> => <<"Tour Eiffel">>,
+                         <<"resume">> => <<"La tour Eiffel mesure 324 metres de hauteur au total.">>}}},
+    Items = emquest_handler:ranked_items([0], Raw),
+    Entries = emquest_evidence:build(<<"tour eiffel hauteur">>, Items, disabled,
+                                     erlang:monotonic_time(millisecond) + 100),
+    true = lists:any(fun(#{url := U}) -> U =:= <<"http://example.com/eiffel">> end,
+                     Entries),
     ok.

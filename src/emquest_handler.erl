@@ -52,6 +52,7 @@
 -export([init/2, fetch_from_agent/3, fetch_from_disco/2, normalise_item/1,
          security_headers/1, internal_exposed/0,
          client_ip/1, response_ok/3, fetch_via_relay/3, cap_items/1]).
+-export([ranked_items/2]).
 -export([trust_tier/1, peer_admin_json/1, is_root_pubkey/1, hub_query_allowed/1]).
 
 %% Default trust assigned to em_pop peers that have no recorded trust score.
@@ -422,7 +423,7 @@ run_pipeline_full(Query, Req, Wiki, Deadline) ->
     sse_reorder(Req, FinalSids2, FinalScores),
     maybe_cache(Query, FinalSids2, ItemsBySid),
     send_evidence(Query,
-                  [maps:get(Sid, ItemsBySid) || Sid <- FinalSids2, is_map_key(Sid, ItemsBySid)],
+                  ranked_items(FinalSids2, ItemsBySid),
                   Wiki, Deadline, Req),
 
     cowboy_req:stream_body(<<>>, fin, Req).
@@ -475,9 +476,14 @@ replay_cached(Items, Req) ->
 %% Empty result sets are skipped so failures are never cached.
 maybe_cache(_Query, [], _ItemsBySid) -> ok;
 maybe_cache(Query, FinalSids, ItemsBySid) ->
-    Items = [normalise_item(maps:get(Sid, ItemsBySid, #{})) || Sid <- FinalSids],
-    _ = (catch em_cache:put_in_cache(Query, Items, 600)),
+    _ = (catch em_cache:put_in_cache(Query, ranked_items(FinalSids, ItemsBySid), 600)),
     ok.
+
+%% @doc The final-ordered, normalised items for Sids (what the cache stores
+%% and what evidence is built from).
+-spec ranked_items([non_neg_integer()], map()) -> [map()].
+ranked_items(Sids, ItemsBySid) ->
+    [normalise_item(maps:get(Sid, ItemsBySid, #{})) || Sid <- Sids].
 
 %%====================================================================
 %% Streaming disco collection
