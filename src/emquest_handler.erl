@@ -14,6 +14,8 @@
 %%% {"type": "reorder", "sids": [N,...], "scores": {"N": 0-3, ...}}
 %%% {"type": "evidence", "entries": [{"n","text","url","title","source"},...]}
 %%%                       (after the final reorder, before the stream closes)
+%%% {"type": "card",   "card": {"kind": "recipe", "name", "ingredients", "steps", ...}}
+%%%                       (recipe questions only, after `evidence', when found in time)
 %%% {"type": "error",   "message": "..."}
 %%% '''
 %%%
@@ -314,6 +316,7 @@ run_pipeline(Query, Req) ->
             replay_cached(Cached, Req),
             %% Wikipedia is started lazily, only if the evidence must be rebuilt.
             send_evidence(Query, Cached, lazy, Req),
+            send_card(Query, lazy, Req),
             cowboy_req:stream_body(<<>>, fin, Req);
         _ ->
             run_pipeline_full(Query, Req)
@@ -330,9 +333,27 @@ start_wiki(Query) ->
                  + emconf:get_int("evidence", "wiki_timeout_ms", 3000)}
     end.
 
+%% @private Start the recipe card search (`disabled' when the query is not a
+%% recipe question or the guide is off); returns the handle and the deadline
+%% the card is awaited until (the same one the worker works to).
+start_guide(Query) ->
+    Deadline = erlang:monotonic_time(millisecond)
+                   + emconf:get_int("guide", "timeout_ms", 8000),
+    case card_cached(Query) of
+        {ok, _} -> {disabled, Deadline};   %% send_card/3 replays it
+        none -> {emquest_guide:start(Query), Deadline}
+    end.
+
+card_cached(Query) ->
+    case (catch em_cache:get_from_cache(<<"card:", Query/binary>>)) of
+        {ok, [Card]} when is_map(Card) -> {ok, Card};
+        _ -> none
+    end.
+
 run_pipeline_full(Query, Req) ->
-    %% Wikipedia fetch runs in the background from the very start.
+    %% Wikipedia fetch and recipe search run in the background from the start.
     Wiki = start_wiki(Query),
+    Guide = start_guide(Query),
     logger:notice("[emquest] query: ~ts", [Query]),
 
     %% Step 1 — expand query into sub-queries (HF topics ->
@@ -433,6 +454,7 @@ run_pipeline_full(Query, Req) ->
     sse_reorder(Req, FinalSids2, FinalScores),
     maybe_cache(Query, FinalSids2, ItemsBySid),
     send_evidence(Query, ranked_items(FinalSids2, ItemsBySid), Wiki, Req),
+    send_card(Query, Guide, Req),
 
     cowboy_req:stream_body(<<>>, fin, Req).
 
@@ -444,6 +466,31 @@ run_pipeline_full(Query, Req) ->
 send_evidence(Query, Items, Wiki, Req) ->
     try
         sse_evidence(Req, evidence_entries(Query, Items, Wiki))
+    catch _:_ -> ok
+    end.
+
+%% @private
+%% @doc Send the `card' event: cached card when present, else the guide's
+%% (cached when found). `Guide' is `{Handle, Deadline}' from `start_guide/1',
+%% or `lazy' (started only on a cache miss). Never raises.
+send_card(Query, Guide0, Req) ->
+    try
+        Key = <<"card:", Query/binary>>,
+        case card_cached(Query) of
+            {ok, Card} ->
+                sse_card(Req, Card);
+            none ->
+                {Handle, Deadline} = case Guide0 of
+                                         lazy -> start_guide(Query);
+                                         G -> G
+                                     end,
+                case emquest_guide:await(Handle, Deadline) of
+                    {ok, Card} ->
+                        sse_card(Req, Card),
+                        catch em_cache:put_in_cache(Key, [Card], 600);
+                    none -> ok
+                end
+        end
     catch _:_ -> ok
     end.
 
@@ -1362,6 +1409,18 @@ sse_evidence(Req, Entries) ->
         <<"entries">> => Entries
     })),
     cowboy_req:stream_body(<<"data: ", Payload/binary, "\n\n">>, nofin, Req).
+
+%% @private
+%% @doc Send a `card' SSE event (card map already JSON-ready).
+-spec sse_card(cowboy_req:req(), map()) -> ok.
+sse_card(Req, Card) ->
+    Payload = iolist_to_binary(json:encode(#{
+        <<"type">> => <<"card">>,
+        <<"card">> => Card
+    })),
+    cowboy_req:stream_body(<<"data: ", Payload/binary, "
+
+">>, nofin, Req).
 
 %% @private
 %% @doc Send a `reorder' SSE event with the final ranked sid list and scores.
