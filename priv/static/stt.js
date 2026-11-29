@@ -10,7 +10,7 @@
  *   EmquestSTT.preload({onProgress}) -> Promise   (warm the model)
  *   EmquestSTT.transcribe(pcm16k, {language, onProgress}) -> Promise<string>
  */
-import { pipeline, env } from '/static/vendor/transformers.js';
+import { pipeline, env } from '/static/vendor/transformers.js?v=3.8.1';
 
 /* Mobile can't afford large-v3-turbo (~1 GB + heavy inference): use the lighter
  * multilingual whisper-small (~460 MB, far lighter to run) there, turbo on
