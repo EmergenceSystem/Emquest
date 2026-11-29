@@ -35,18 +35,35 @@ await_returns_candidates_test() ->
     ?assertEqual([Cand], emquest_wiki:await(Ref, erlang:monotonic_time(millisecond) + 1000)).
 
 await_late_reply_leaves_no_message_test() ->
-    Ref = emquest_wiki:start_with(fun() -> timer:sleep(150), [#{}] end),
-    ?assertEqual([], emquest_wiki:await(Ref, erlang:monotonic_time(millisecond) + 20)),
-    timer:sleep(300),
+    Self = self(),
+    {Ref, Pid} = emquest_wiki:start_with(fun() -> receive go -> [#{}] end end),
+    ?assertEqual([], emquest_wiki:await({Ref, Pid}, erlang:monotonic_time(millisecond) + 20)),
+    %% the worker is killed at the timeout
+    MRef = erlang:monitor(process, Pid),
+    receive {'DOWN', MRef, _, _, _} -> ok after 1000 -> error(worker_alive) end,
+    Pid ! go,
+    Self ! sync,
+    receive sync -> ok end,
     ?assertEqual({messages, []}, process_info(self(), messages)).
+
+remaining_test() ->
+    ?assertEqual(500, emquest_wiki:remaining(1500, 1000)),
+    ?assertEqual(1, emquest_wiki:remaining(1000, 1000)),
+    ?assertEqual(1, emquest_wiki:remaining(1000, 2000)).
+
+search_terms_keep_unstemmed_test() ->
+    Terms = emquest_wiki:search_terms(<<"Quelle est l'histoire de Londres ?"/utf8>>),
+    ?assertEqual([<<"histoire">>, <<"londres">>], Terms),
+    ?assertEqual([<<"\x{e9}t\x{e9}"/utf8>>], emquest_wiki:search_terms(<<"\x{c9}t\x{e9}"/utf8>>)).
 
 await_expired_deadline_test() ->
     Ref = emquest_wiki:start_with(fun() -> [#{}] end),
-    timer:sleep(50),
+    {Alias, _} = Ref,
+    receive {wiki, Alias, _} = M -> self() ! M after 1000 -> error(no_answer) end,
     %% the answer already arrived: an expired deadline still takes it
     ?assertEqual([#{}], emquest_wiki:await(Ref, erlang:monotonic_time(millisecond) - 5)),
     ?assertEqual({messages, []}, process_info(self(), messages)).
 
 article_url_test() ->
     ?assertEqual(<<"https://fr.wikipedia.org/wiki/Pont_du_Gard">>, emquest_wiki:article_url(<<"Pont du Gard">>)),
-    ?assertEqual(<<"https://fr.wikipedia.org/wiki/N%C3%A9m_r%C3%A1n">>, emquest_wiki:article_url(<<"Ném rán"/utf8>>)).
+    ?assertEqual(<<"https://fr.wikipedia.org/wiki/N%C3%A9m_r%C3%A1n">>, emquest_wiki:article_url(<<"N\x{e9}m r\x{e1}n"/utf8>>)).

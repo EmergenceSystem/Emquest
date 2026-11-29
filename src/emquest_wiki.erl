@@ -11,9 +11,12 @@
 -module(emquest_wiki).
 
 -export([start/1, await/2, best_article/2, parse_search/1, parse_extract/1,
-         article_url/1]).
+         article_url/1, search_terms/1, remaining/2]).
 %% Test hook: run an arbitrary fun in the worker.
 -export([start_with/1]).
+
+-type handle() :: {reference(), pid()}.
+-export_type([handle/0]).
 
 -define(BASE_URL, "https://fr.wikipedia.org/w/api.php").
 -define(WIKI_URL, <<"https://fr.wikipedia.org/wiki/">>).
@@ -27,35 +30,40 @@
 %%--------------------------------------------------------------------
 
 %% @doc Start the fetch for Query; `disabled' when `[evidence] wiki' is off.
--spec start(binary()) -> reference() | disabled.
+-spec start(binary()) -> handle() | disabled.
 start(Query) ->
     case emconf:get_bool("evidence", "wiki", true) of
-        true -> start_with(fun() -> fetch(Query) end);
+        true ->
+            %% one budget from here for search + extract together
+            Deadline = erlang:monotonic_time(millisecond)
+                           + emconf:get_int("evidence", "wiki_timeout_ms", 3000),
+            start_with(fun() -> fetch(Query, Deadline) end);
         false -> disabled
     end.
 
-%% @doc Run Fun in a worker; its result is sent to the returned alias.
--spec start_with(fun(() -> [emquest_evidence:cand()])) -> reference().
+%% @doc Run Fun in a worker; its result is sent to the handle's alias.
+-spec start_with(fun(() -> [emquest_evidence:cand()])) -> handle().
 start_with(Fun) ->
     Ref = alias([reply]),
-    spawn(fun() ->
-              Cands = try Fun() catch _:_ -> [] end,
-              Ref ! {wiki, Ref, Cands}
-          end),
-    Ref.
+    Pid = spawn(fun() ->
+                    Cands = try Fun() catch _:_ -> [] end,
+                    Ref ! {wiki, Ref, Cands}
+                end),
+    {Ref, Pid}.
 
 %% @doc Wait until Deadline (erlang:monotonic_time(millisecond)); `[]' on
-%% timeout. The alias is dropped afterwards, so a late answer is discarded
-%% by the runtime and no message stays in the mailbox.
--spec await(reference() | disabled, integer()) -> [emquest_evidence:cand()].
+%% timeout, where the worker is killed. The alias is dropped afterwards, so
+%% a late answer is discarded and no message stays in the mailbox.
+-spec await(handle() | disabled, integer()) -> [emquest_evidence:cand()].
 await(disabled, _Deadline) -> [];
-await(Ref, Deadline) ->
+await({Ref, Pid}, Deadline) ->
     Wait = erlang:max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
         {wiki, Ref, Cands} ->
             unalias(Ref),
             Cands
     after Wait ->
+        exit(Pid, kill),
         unalias(Ref),
         %% an answer may have landed between the timeout and unalias/1
         receive {wiki, Ref, Late} -> Late after 0 -> [] end
@@ -113,29 +121,56 @@ article_url(Title) ->
 %% Worker
 %%--------------------------------------------------------------------
 
-fetch(Query) ->
+%% @doc Content words of the query as typed (lowercase, accents kept, no
+%% stop words, no trailing-s stem): what Wikipedia's search indexes.
+-spec search_terms(binary()) -> [binary()].
+search_terms(Query) ->
+    Raw = re:split(string:lowercase(Query), "[^\\p{L}\\p{N}]+",
+                   [unicode, ucp, {return, binary}]),
+    uniq([W || W <- Raw, emquest_evidence:words(W) =/= []]).
+
+uniq(L) -> uniq(L, []).
+uniq([], Acc) -> lists:reverse(Acc);
+uniq([H | T], Acc) ->
+    case lists:member(H, Acc) of
+        true -> uniq(T, Acc);
+        false -> uniq(T, [H | Acc])
+    end.
+
+%% @doc Milliseconds left until Deadline, at least 1 (httpc needs a
+%% positive timeout).
+-spec remaining(integer(), integer()) -> pos_integer().
+remaining(Deadline, Now) -> erlang:max(1, Deadline - Now).
+
+fetch(Query, Deadline) ->
     Subject = emquest_evidence:words(Query),
-    case Subject of
+    case search_terms(Query) of
         [] -> [];
-        _ ->
+        Terms ->
             SearchQs = [{"action", "query"}, {"list", "search"},
-                        {"srsearch", binary_to_list(iolist_to_binary(lists:join(<<" ">>, Subject)))},
+                        {"srsearch", binary_to_list(iolist_to_binary(lists:join(<<" ">>, Terms)))},
                         {"srlimit", integer_to_list(?SEARCH_LIMIT)}, {"format", "json"}],
-            case http_get(SearchQs) of
+            case http_get(SearchQs, Deadline) of
                 {ok, Body} ->
                     case best_article(parse_search(Body), Subject) of
-                        {ok, Title} -> article(Title);
+                        {ok, Title} -> article(Title, Deadline);
                         none -> []
                     end;
                 error -> []
             end
     end.
 
-article(Title) ->
+article(Title, Deadline) ->
+    case erlang:monotonic_time(millisecond) >= Deadline of
+        true -> [];
+        false -> article_fetch(Title, Deadline)
+    end.
+
+article_fetch(Title, Deadline) ->
     Qs = [{"action", "query"}, {"prop", "extracts"}, {"explaintext", "1"},
           {"redirects", "1"}, {"format", "json"},
           {"titles", binary_to_list(Title)}],
-    case http_get(Qs) of
+    case http_get(Qs, Deadline) of
         {ok, Body} ->
             Url = article_url(Title),
             Sents = lists:sublist(emquest_evidence:sentences(parse_extract(Body)), ?SENTENCES),
@@ -145,9 +180,9 @@ article(Title) ->
         error -> []
     end.
 
-http_get(Params) ->
+http_get(Params, Deadline) ->
     Base = application:get_env(emquest, evidence_wiki_url, ?BASE_URL),
-    Timeout = emconf:get_int("evidence", "wiki_timeout_ms", 3000),
+    Timeout = remaining(Deadline, erlang:monotonic_time(millisecond)),
     Url = Base ++ "?" ++ uri_string:compose_query(utf8_params(Params)),
     Ssl = [{verify, verify_peer}, {cacerts, public_key:cacerts_get()},
            {customize_hostname_check,
