@@ -10,6 +10,12 @@
 %%% Encoding: tok with max_length 128, inputs trimmed to their real
 %%% token length before `onyx:run', mean pooling over the tokens, L2
 %%% normalisation. Vectors come back as float lists.
+%%%
+%%% Concurrency: encoding runs inside the gen_server, so calls are
+%%% serialised. A call carries its own deadline (the caller's timeout):
+%%% the server stops encoding and answers `error' once it has passed, and
+%%% skips requests that were already stale when dequeued, so callers that
+%%% timed out do not keep the server busy (at most one text overshoots).
 %%% @end
 %%%-------------------------------------------------------------------
 -module(emquest_encoder).
@@ -27,6 +33,8 @@
 %% failed (monotonic ms of the failure; retried after ?RETRY_AFTER_MS).
 -type slot() :: {ready, map()} | loading | {failed, integer()}.
 -record(st, {slots = #{} :: #{term() => slot()},
+             %% running loaders: pid => {monitor ref, dir}
+             loaders = #{} :: #{pid() => {reference(), term()}},
              loader :: fun((term()) -> map() | {error, term()})}).
 
 -spec start_link() -> {ok, pid()} | {error, term()}.
@@ -62,7 +70,11 @@ embed_many(Texts, Timeout) ->
 embed_many_dir(_Dir, [], _Timeout) ->
     {ok, []};
 embed_many_dir(Dir, Texts, Timeout) when is_list(Texts) ->
-    try gen_server:call(?MODULE, {embed, Dir, Texts}, Timeout)
+    Deadline = case Timeout of
+                   infinity -> infinity;
+                   _ -> now_ms() + Timeout
+               end,
+    try gen_server:call(?MODULE, {embed, Dir, Texts, Deadline}, Timeout)
     catch _:_ -> error
     end.
 
@@ -85,10 +97,10 @@ init(Opts) ->
 handle_continue({preload, undefined}, S) -> {noreply, S};
 handle_continue({preload, Dir}, S) -> {noreply, start_load(Dir, S)}.
 
-handle_call({embed, Dir, Texts}, _From, S = #st{slots = Sl}) ->
+handle_call({embed, Dir, Texts, Deadline}, _From, S = #st{slots = Sl}) ->
     case maps:get(Dir, Sl, undefined) of
         {ready, Model} ->
-            Reply = try {ok, [encode(Model, T) || T <- Texts]}
+            Reply = try encode_all(Model, Texts, Deadline)
                     catch _:_ -> error
                     end,
             {reply, Reply, S};
@@ -106,12 +118,28 @@ handle_call(_, _, S) -> {reply, error, S}.
 
 handle_cast(_, S) -> {noreply, S}.
 
-handle_info({loaded, Dir, Result}, S = #st{slots = Sl}) ->
+handle_info({loaded, Dir, Pid, Result}, S = #st{slots = Sl, loaders = Ls}) ->
+    case maps:take(Pid, Ls) of
+        {{Ref, _}, Ls1} -> erlang:demonitor(Ref, [flush]);
+        error -> Ls1 = Ls
+    end,
     Slot = case Result of
                {error, _} -> {failed, now_ms()};
                Model -> {ready, Model}
            end,
-    {noreply, S#st{slots = Sl#{Dir => Slot}}};
+    {noreply, S#st{slots = Sl#{Dir => Slot}, loaders = Ls1}};
+%% the loader died without answering (killed): the slot would stay
+%% `loading' forever, so mark it failed (retried after the backoff)
+handle_info({'DOWN', _Ref, process, Pid, _Why}, S = #st{slots = Sl, loaders = Ls}) ->
+    case maps:take(Pid, Ls) of
+        {{_, Dir}, Ls1} ->
+            Sl1 = case maps:get(Dir, Sl, undefined) of
+                      loading -> Sl#{Dir => {failed, now_ms()}};
+                      _ -> Sl
+                  end,
+            {noreply, S#st{slots = Sl1, loaders = Ls1}};
+        error -> {noreply, S}
+    end;
 handle_info(_, S) -> {noreply, S}.
 
 %%====================================================================
@@ -120,13 +148,24 @@ handle_info(_, S) -> {noreply, S}.
 
 now_ms() -> erlang:monotonic_time(millisecond).
 
-start_load(Dir, S = #st{slots = Sl, loader = Loader}) ->
+start_load(Dir, S = #st{slots = Sl, loaders = Ls, loader = Loader}) ->
     Self = self(),
-    _ = spawn(fun() ->
+    {Pid, Ref} = spawn_monitor(fun() ->
                   R = try Loader(Dir) catch C:E -> {error, {C, E}} end,
-                  Self ! {loaded, Dir, R}
+                  Self ! {loaded, Dir, self(), R}
               end),
-    S#st{slots = Sl#{Dir => loading}}.
+    S#st{slots = Sl#{Dir => loading}, loaders = Ls#{Pid => {Ref, Dir}}}.
+
+%% Encode in order; `error' once the caller's deadline has passed.
+encode_all(Model, Texts, Deadline) ->
+    encode_all(Model, Texts, Deadline, []).
+
+encode_all(_Model, [], _Deadline, Acc) -> {ok, lists:reverse(Acc)};
+encode_all(Model, [T | Rest], Deadline, Acc) ->
+    case Deadline =/= infinity andalso now_ms() >= Deadline of
+        true -> error;
+        false -> encode_all(Model, Rest, Deadline, [encode(Model, T) | Acc])
+    end.
 
 load(Dir) ->
     try

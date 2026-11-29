@@ -17,6 +17,7 @@
 -export([embed/1, embed_many/1, rerank/2]).
 
 -define(EMBED_URL, "http://127.0.0.1:8085/embed").
+%% overridable with the app env `emquest, hf_url' (tests)
 -define(RERANK_URL, "http://127.0.0.1:8085/rerank").
 -define(TIMEOUT, 4000).
 
@@ -46,7 +47,12 @@ embed_many([]) ->
     {ok, []};
 embed_many(Texts) when is_list(Texts) ->
     case emquest_encoder:enabled() of
-        true  -> emquest_encoder:embed_many(Texts);
+        true  ->
+            %% still loading / failed load / not started: use the service
+            case emquest_encoder:embed_many(Texts) of
+                {ok, _} = Ok -> Ok;
+                error        -> embed_many_http(Texts)
+            end;
         false -> embed_many_http(Texts)
     end.
 
@@ -55,7 +61,7 @@ embed_many(Texts) when is_list(Texts) ->
 embed_many_http(Texts) ->
     _ = application:ensure_all_started(inets),
     Body = iolist_to_binary(json:encode(#{<<"texts">> => Texts})),
-    Req  = {?EMBED_URL, [], "application/json", Body},
+    Req  = {application:get_env(emquest, hf_url, ?EMBED_URL), [], "application/json", Body},
     case httpc:request(post, Req, [{timeout, ?TIMEOUT}],
                         [{body_format, binary}]) of
         {ok, {{_, 200, _}, _, RespBin}} ->
