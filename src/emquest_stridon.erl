@@ -17,6 +17,10 @@
 %%% failures without a success in between, requests answer `error' at once
 %%% for ?PAUSE_MS, then one more is tried.
 %%%
+%%% Lack of time is not a failure. A request that even a fast child could
+%%% not finish in time is not sent, and a missed deadline counts only when a
+%%% slow but healthy child would have met it. Both answer `late'.
+%%%
 %%% The server never blocks on the child, so a shutdown is handled at once
 %%% even during a request: `terminate/2' kills the child and waits for its
 %%% end (closing the port would leave a busy or hung child running).
@@ -40,11 +44,22 @@
 -define(REPLY_MAX_MS, 30000).
 %% longest wait for a killed child's end
 -define(KILL_WAIT_MS, 1000).
+%% Measured on the Pi 4 with stridon's MiniLM model: at best 1.2 ms per token
+%% in large requests, at least 23 ms for a very short one; at worst (idle CPU
+%% clock, other load) 1.2 s for 320 tokens, 2.7 s for 800, 2.9 s for 2048.
+%% A new child adds about 0.1 s.
+%% Below MIN_MS a request cannot succeed (a killed child for nothing) ...
+-define(MIN_MS(Tokens), (100 + (Tokens) * 6 div 5)).
+%% ... and a healthy child takes at most HEALTHY_MS.
+-define(HEALTHY_MS(Tokens), (500 + (Tokens) * 3)).
 
 -type command() :: {Bin :: file:filename(), Model :: file:filename()}.
 
 -record(req, {from :: gen_server:from(),
               count :: pos_integer(),
+              deadline :: integer() | infinity,
+              %% a healthy child has the time to answer
+              enough :: boolean(),
               buf = <<>> :: binary(),
               timer :: reference()}).
 -record(st, {command :: command() | undefined,
@@ -54,12 +69,13 @@
              failures = 0 :: non_neg_integer(),
              retry_at :: integer() | undefined,
              pause_ms :: pos_integer(),
-             reply_max_ms :: pos_integer()}).
+             reply_max_ms :: pos_integer(),
+             kill :: fun((non_neg_integer()) -> term())}).
 
 -spec start_link() -> {ok, pid()} | {error, term()}.
 start_link() -> start_link(#{}).
 
-%% @doc Options (test hooks): `pause_ms', `reply_max_ms'.
+%% @doc Options (test hooks): `pause_ms', `reply_max_ms', `kill' (fun(OsPid)).
 -spec start_link(map()) -> {ok, pid()} | {error, term()}.
 start_link(Opts) ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, Opts, []).
@@ -76,8 +92,9 @@ configured() ->
     end.
 
 %% @doc Vectors of at most ?MAX_TEXTS texts, each given as its token ids
-%% (i32 little endian). Deadline is in monotonic milliseconds.
--spec embed(command(), [binary()], integer() | infinity) -> {ok, [[float()]]} | error.
+%% (i32 little endian). Deadline is in monotonic milliseconds; `late' when
+%% there is, or was, not enough time before it.
+-spec embed(command(), [binary()], integer() | infinity) -> {ok, [[float()]]} | late | error.
 embed(_Command, [], _Deadline) ->
     {ok, []};
 embed(Command, Texts, Deadline) ->
@@ -86,10 +103,11 @@ embed(Command, Texts, Deadline) ->
         false -> error;
         true ->
             Body = [[<<(byte_size(Ids) div 4):32/little>>, Ids] || Ids <- Texts],
+            Tokens = iolist_size(Texts) div 4,
             %% no call timeout: the server answers by the deadline
-            try gen_server:call(?MODULE, {embed, Command, Count, Body, Deadline}, infinity) of
+            try gen_server:call(?MODULE, {embed, Command, {Count, Tokens, Body}, Deadline}, infinity) of
                 {ok, Dim, Bin} -> vectors(Dim, Bin);
-                error -> error
+                Other -> Other
             catch _:_ -> error
             end
     end.
@@ -106,24 +124,26 @@ init(Opts) ->
         _ -> ok
     end,
     {ok, #st{pause_ms = maps:get(pause_ms, Opts, ?PAUSE_MS),
-             reply_max_ms = maps:get(reply_max_ms, Opts, ?REPLY_MAX_MS)}}.
+             reply_max_ms = maps:get(reply_max_ms, Opts, ?REPLY_MAX_MS),
+             kill = maps:get(kill, Opts, fun os_kill/1)}}.
 
 %% Requests come from one process, one at a time: a new one during another
 %% means that the first caller died.
-handle_call({embed, _, _, _, _} = Msg, From, S = #st{req = #req{}}) ->
+handle_call({embed, _, _, _} = Msg, From, S = #st{req = #req{}}) ->
     handle_call(Msg, From, fail(caller_gone, S));
-handle_call({embed, Command, _, _, _} = Msg, From, S = #st{command = Old}) when Command =/= Old ->
+handle_call({embed, Command, _, _} = Msg, From, S = #st{command = Old}) when Command =/= Old ->
     handle_call(Msg, From, (stop_child(S))#st{command = Command, failures = 0, retry_at = undefined});
-handle_call({embed, _, Count, Body, Deadline}, From, S) ->
+handle_call({embed, _, {Count, Tokens, Body}, Deadline}, From, S = #st{retry_at = RetryAt}) ->
     Now = now_ms(),
-    Paused = S#st.retry_at =/= undefined andalso Now < S#st.retry_at,
-    %% an integer is smaller than the atom infinity
-    case Paused orelse Now >= Deadline of
-        true -> {reply, error, S};
-        false ->
-            Timer = erlang:start_timer(min(Deadline, Now + S#st.reply_max_ms),
-                                       self(), deadline, [{abs, true}]),
-            S1 = S#st{req = #req{from = From, count = Count, timer = Timer}},
+    if
+        %% an integer is smaller than the atom infinity
+        Deadline < Now + ?MIN_MS(Tokens) -> {reply, late, S};
+        RetryAt =/= undefined, Now < RetryAt -> {reply, error, S};
+        true ->
+            End = min(Deadline, Now + S#st.reply_max_ms),
+            Timer = erlang:start_timer(End, self(), deadline, [{abs, true}]),
+            S1 = S#st{req = #req{from = From, count = Count, deadline = Deadline,
+                                 enough = End - Now >= ?HEALTHY_MS(Tokens), timer = Timer}},
             {noreply, send([<<Count:32/little>>, Body], S1)}
     end;
 handle_call(_, _, S) -> {reply, error, S}.
@@ -145,8 +165,18 @@ handle_info({Port, {exit_status, Status}}, S = #st{child = {Port, _}, req = Req}
 %% the pipe broke: the program may still run
 handle_info({'EXIT', Port, Why}, S = #st{child = {Port, _}}) ->
     {noreply, fail({port, Why}, S)};
-handle_info({timeout, Timer, deadline}, S = #st{req = #req{timer = Timer}}) ->
-    {noreply, fail(deadline, S)};
+handle_info({timeout, Timer, deadline}, S = #st{req = Req = #req{timer = Timer}}) ->
+    Reply = case now_ms() >= Req#req.deadline of
+                true -> late;
+                false -> error
+            end,
+    S1 = done(Reply, stop_child(S)),
+    case Req#req.enough of
+        true -> {noreply, fail(deadline, S1)};
+        false ->
+            ?LOG_WARNING("[emquest_stridon] child too slow for a short deadline"),
+            {noreply, S1}
+    end;
 %% leftovers of an earlier child or timer
 handle_info(_, S) -> {noreply, S}.
 
@@ -211,12 +241,16 @@ fail(Why, S0) ->
 %% Kill the child and wait for its end, unless it has already exited (its
 %% OS pid may then belong to another process).
 stop_child(S = #st{child = undefined}) -> S;
-stop_child(S = #st{child = {Port, OsPid}}) ->
+stop_child(S = #st{child = {Port, OsPid}, kill = Kill}) ->
     receive
         {Port, {exit_status, _}} -> ok
     after 0 ->
-        _ = os:cmd("kill -KILL " ++ integer_to_list(OsPid)),
-        %% a port closed by a broken pipe reports no exit status
+        case try_kill(Kill, OsPid) of
+            ok -> ok;
+            %% no descriptor left: closing the port gives some back
+            error -> close(Port), try_kill(Kill, OsPid)
+        end,
+        %% a closed port (also by a broken pipe) reports no exit status
         Wait = case erlang:port_info(Port) of
                    undefined -> 0;
                    _ -> ?KILL_WAIT_MS
@@ -226,8 +260,22 @@ stop_child(S = #st{child = {Port, OsPid}}) ->
         after Wait -> ok
         end
     end,
-    catch port_close(Port),
+    close(Port),
     S#st{child = undefined}.
+
+close(Port) ->
+    try port_close(Port) catch error:badarg -> true end.
+
+%% os:cmd/1 raises when it cannot open a port.
+try_kill(Kill, OsPid) ->
+    try Kill(OsPid), ok
+    catch
+        _:Why ->
+            ?LOG_WARNING("[emquest_stridon] cannot kill child ~p: ~p", [OsPid, Why]),
+            error
+    end.
+
+os_kill(OsPid) -> os:cmd("kill -KILL " ++ integer_to_list(OsPid)).
 
 vectors(Dim, Bin) ->
     Vs = [[X || <<X:32/float-little>> <= V] || <<V:(Dim * 4)/binary>> <= Bin],

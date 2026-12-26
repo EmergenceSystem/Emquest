@@ -134,6 +134,14 @@ stridon_missing_uses_onnx_test() ->
         conf_restore(Conf)
     end.
 
+supervised_test() ->
+    Old = os:getenv("EMQUEST_HTTP"),
+    os:putenv("EMQUEST_HTTP", "false"),
+    {ok, {_, Children}} = emquest_sup:init([]),
+    case Old of false -> os:unsetenv("EMQUEST_HTTP"); _ -> os:putenv("EMQUEST_HTTP", Old) end,
+    ?assertMatch([#{start := {emquest_stridon, start_link, []}, restart := permanent}],
+                 [C || C = #{id := emquest_stridon} <- Children]).
+
 stridon_test_() ->
     case os:type() of
         {unix, _} ->
@@ -141,6 +149,8 @@ stridon_test_() ->
              || {Name, Script, Test} <-
                     [{"vectors", "ok", fun stridon_vectors/1},
                      {"exit, then back", "exit", fun stridon_exit/1},
+                     {"one failure", "exit\nok", fun stridon_one_failure/1},
+                     {"too little time", "ok", fun stridon_too_little_time/1},
                      {"deadline", "ok hang", fun stridon_deadline/1},
                      {"bad text", "ok", fun stridon_bad_text/1}]];
         _ -> []
@@ -165,6 +175,21 @@ stridon_exit(F) ->
     ?assertEqual([dir()], onnx_loads()),
     emquest_stridon_tests:fake_script(F, "ok"),
     ?assertEqual({ok, [[1.0, 3.0, 6.0]]}, emquest_encoder:embed_many([<<"a">>], 20000)).
+
+%% a single failure is retried with a new child, not with ONNX
+stridon_one_failure(F) ->
+    ?assertEqual({ok, [[1.0, 3.0, 6.0]]}, emquest_encoder:embed_many([<<"a">>], 20000)),
+    ?assertEqual(2, length(emquest_stridon_tests:pids(F))),
+    ?assertEqual([], onnx_loads()).
+
+%% 16 texts of 128 tokens in 1.5 s: no child is lost and ONNX is not loaded
+stridon_too_little_time(F) ->
+    {ok, _} = emquest_encoder:embed_many([<<"a">>], 20000),
+    Long = lists:duplicate(16, binary:copy(<<"a ">>, 200)),
+    ?assertEqual(error, emquest_encoder:embed_many(Long, 1500)),
+    ?assertMatch({ok, _}, emquest_encoder:embed_many(Long, 20000)),
+    ?assertEqual(1, length(emquest_stridon_tests:pids(F))),
+    ?assertEqual([], onnx_loads()).
 
 %% no time left: ONNX would not help, so it is not loaded
 stridon_deadline(_) ->

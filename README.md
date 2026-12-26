@@ -138,8 +138,10 @@ stridon_model = /path/to/minilm.senc
 `stridon_model` are also set and both files exist, the vectors come from
 `stridon embed` instead, a separate and much faster program that Emquest starts and stops
 itself. `model_dir` is still needed: the tokenizer is read from it, and `model.onnx` is
-loaded only if stridon fails. A failed stridon is restarted at the next request, or after
-a minute when it keeps failing.
+loaded only if stridon fails twice in a row for a request. Once loaded, it stays in memory
+(about 470 MB) until the node restarts. A failed stridon is restarted at the next request,
+or after a minute when it keeps failing. After changing the stridon settings or replacing
+its files, restart the node.
 
 ---
 

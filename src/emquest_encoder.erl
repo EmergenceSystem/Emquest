@@ -14,9 +14,11 @@
 %%% With `stridon_bin' and `stridon_model' set and present,
 %%% `embed_many/1,2' takes its vectors from {@link emquest_stridon}, a much
 %%% faster external program running the same model; only the tokenizer is
-%%% then loaded from `model_dir'. The ONNX session is loaded the first time
-%%% stridon fails with time left for the request (which answers `error',
-%%% like any request during a load), and stays loaded for later failures.
+%%% then loaded from `model_dir'. A failed stridon request is tried once
+%%% more, with a new child; if that fails too, with time left, the ONNX
+%%% model takes over. Its session is loaded the first time this happens (the
+%%% request answers `error', like any request during a load) and then stays
+%%% in memory until the node restarts.
 %%%
 %%% Concurrency: encoding runs inside the gen_server, so calls are
 %%% serialised. A call carries its own deadline (the caller's timeout):
@@ -209,7 +211,7 @@ expired(Deadline) -> Deadline =/= infinity andalso now_ms() >= Deadline.
 
 %% Same with stridon, a few texts per request. `failed': it did not
 %% answer and there is time left; `error': no other encoder would help
-%% (deadline passed, or a text cannot be tokenized).
+%% (too little time, or a text cannot be tokenized).
 stridon_all(Command, Tok, Texts, Deadline) ->
     stridon_all(Command, Tok, Texts, Deadline, []).
 
@@ -217,21 +219,24 @@ stridon_all(_Command, _Tok, [], _Deadline, Acc) -> {ok, lists:append(lists:rever
 stridon_all(Command, Tok, Texts, Deadline, Acc) ->
     {Now, Later} = lists:split(min(?STRIDON_TEXTS, length(Texts)), Texts),
     Reply = case expired(Deadline) of
-                true -> error;
+                true -> late;
                 false ->
                     try [ids(Tok, T) || T <- Now] of
-                        Ids -> emquest_stridon:embed(Command, Ids, Deadline)
+                        Ids -> stridon_twice(Command, Ids, Deadline)
                     catch _:_ -> bad_text
                     end
             end,
     case Reply of
         {ok, Vecs} -> stridon_all(Command, Tok, Later, Deadline, [Vecs | Acc]);
-        bad_text -> error;
-        error ->
-            case expired(Deadline) of
-                true -> error;
-                false -> failed
-            end
+        error -> failed;
+        _ -> error
+    end.
+
+%% One failure is not worth loading ONNX: try once more, with a new child.
+stridon_twice(Command, Ids, Deadline) ->
+    case emquest_stridon:embed(Command, Ids, Deadline) of
+        error -> emquest_stridon:embed(Command, Ids, Deadline);
+        Reply -> Reply
     end.
 
 load({tok, Dir}) ->

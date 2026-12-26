@@ -25,21 +25,27 @@ cases() ->
      {hangs, "ok hang", #{}, fun misses_deadline/1},
      {short_then_hangs, "ok short", #{}, fun misses_deadline/1},
      {late_reply, "ok late", #{}, fun misses_deadline/1},
-     {no_deadline, "ok hang", #{reply_max_ms => 500}, fun no_deadline/1},
+     {no_deadline, "ok hang", #{reply_max_ms => 5000}, fun no_deadline/1},
+     {too_little_time, "ok", #{}, fun too_little_time/1},
+     {slow_is_not_a_failure, "hang", #{}, fun slow_is_not_a_failure/1},
+     {hangs_count, "hang", #{}, fun hangs_count/1},
      {killed_while_idle, "ok", #{}, fun killed_while_idle/1},
      {unasked_output, "chatty", #{}, fun unasked_output/1},
      {pause, "exit", #{pause_ms => 1000}, fun pause/1},
+     {pause_again, "exit", #{pause_ms => 1000}, fun pause_again/1},
      {success_resets_count, "ok exit", #{}, fun success_resets_count/1},
      {other_command, "ok", #{}, fun other_command/1},
      {second_caller, "ok hang", #{}, fun second_caller/1},
      {stop_idle, "ok", #{}, fun stop_idle/1},
-     {stop_busy, "ok hang", #{}, fun stop_busy/1}].
+     {stop_busy, "ok hang", #{}, fun stop_busy/1},
+     {kill_fails_once, "ok hang", #{kill => kill_failing(1)}, fun kill_fails_once/1},
+     {kill_fails, "hang", #{kill => kill_failing(1000)}, fun kill_fails/1}].
 
 right_vectors(F) ->
     ?assertEqual({ok, [[7.0, 3.0, 24.0], [5.0, 1.0, 5.0]]}, run(F, [[7, 8, 9], [5]])),
     ?assertEqual({ok, [[5.0, 1.0, 5.0], [7.0, 3.0, 24.0]]}, run(F, [[5], [7, 8, 9]])),
     Many = [lists:seq(I, I + 127) || I <- lists:seq(1, 256)],
-    {ok, Vs} = run(F, Many),
+    {ok, Vs} = run(F, Many, 60000),
     ?assertEqual([[float(hd(T)), 128.0, float(lists:sum(T))] || T <- Many], Vs),
     ?assertEqual(1, length(pids(F))).
 
@@ -49,7 +55,7 @@ bad_requests(F) ->
     ?assertEqual({ok, []}, run(F, [])),
     ?assertEqual(error, run(F, [[1], []])),
     ?assertEqual(error, run(F, lists:duplicate(257, [1]))),
-    ?assertEqual(error, emquest_stridon:embed(F, [ids([1])], now_ms())),
+    ?assertEqual(late, emquest_stridon:embed(F, [ids([1])], now_ms())),
     {ok, _} = run(F, [[1]]),
     ?assertEqual(1, length(pids(F))).
 
@@ -66,7 +72,7 @@ fails_at_once(F) ->
 misses_deadline(F) ->
     {ok, _} = run(F, [[1]]),
     {Us, R} = timer:tc(fun() -> run(F, [[1, 2]], 500) end),
-    ?assertEqual(error, R),
+    ?assertEqual(late, R),
     ?assert(Us >= 500000 andalso Us < 1500000),
     [P] = pids(F),
     wait_gone(P),
@@ -76,9 +82,32 @@ misses_deadline(F) ->
     ?assertEqual(2, length(pids(F))).
 
 no_deadline(F) ->
-    %% the starting child may itself miss this short limit
-    _ = emquest_stridon:embed(F, [ids([1])], infinity),
+    ?assertEqual({ok, [[1.0, 1.0, 1.0]]}, emquest_stridon:embed(F, [ids([1])], infinity)),
     ?assertEqual(error, emquest_stridon:embed(F, [ids([1])], infinity)).
+
+%% 2048 tokens in 1.5 s: not even sent, the child is left alone
+too_little_time(F) ->
+    {ok, _} = run(F, [[1]]),
+    Big = lists:duplicate(16, lists:seq(1, 128)),
+    ?assertEqual(late, run(F, Big, 1500)),
+    ?assertEqual(late, run(F, [[1]], 50)),
+    ?assertMatch({ok, _}, run(F, Big)),
+    [P] = pids(F),
+    ?assertEqual(true, alive(P)).
+
+%% 256 tokens in 600 ms: a healthy child may miss that, so three misses do
+%% not start the pause
+slow_is_not_a_failure(F) ->
+    Slow = lists:duplicate(2, lists:seq(1, 128)),
+    [?assertEqual(late, run(F, Slow, 600)) || _ <- [1, 2, 3]],
+    script(F, "ok"),
+    ?assertMatch({ok, _}, run(F, [[1]])).
+
+%% one token in 700 ms: the child had enough time
+hangs_count(F) ->
+    [?assertEqual(late, run(F, [[1]], 700)) || _ <- [1, 2, 3]],
+    script(F, "ok"),
+    ?assertEqual(error, run(F, [[1]])).
 
 killed_while_idle(F) ->
     {ok, _} = run(F, [[1]]),
@@ -102,6 +131,16 @@ pause(F) ->
     ?assertEqual(3, length(pids(F))),
     timer:sleep(1100),
     ?assertMatch({ok, _}, run(F, [[1]])),
+    ?assertEqual(4, length(pids(F))).
+
+%% one failure after the pause is enough for the next pause
+pause_again(F) ->
+    [?assertEqual(error, run(F, [[1]])) || _ <- [1, 2, 3]],
+    timer:sleep(1100),
+    ?assertEqual(error, run(F, [[1]])),
+    ?assertEqual(4, length(pids(F))),
+    script(F, "ok"),
+    ?assertEqual(error, run(F, [[1]])),
     ?assertEqual(4, length(pids(F))).
 
 success_resets_count(F) ->
@@ -147,6 +186,46 @@ stop_busy(F) ->
     stop(emquest_stridon),
     ?assertEqual(false, alive(P)),
     receive {busy, R} -> ?assertEqual(error, R) after 1000 -> ?assert(false) end.
+
+%% no file descriptor left for `kill' until the port is closed
+kill_fails_once(F) ->
+    Server = whereis(emquest_stridon),
+    {ok, _} = run(F, [[1]]),
+    ?assertEqual(late, run(F, [[1]], 700)),
+    [P] = pids(F),
+    wait_gone(P),
+    ?assertEqual(Server, whereis(emquest_stridon)),
+    ?assertMatch({ok, _}, run(F, [[1]])).
+
+%% the server lives on, and still counts
+kill_fails(F) ->
+    Server = whereis(emquest_stridon),
+    try
+        [?assertEqual(late, run(F, [[1]], 700)) || _ <- [1, 2, 3]],
+        script(F, "ok"),
+        ?assertEqual(error, run(F, [[1]])),
+        ?assertEqual(Server, whereis(emquest_stridon))
+    after
+        [os:cmd("kill -KILL " ++ P) || P <- wait_pids(F, 3, 100)]
+    end.
+
+%% A child that is still starting has not written its pid yet.
+wait_pids(F, N, Tries) ->
+    case pids(F) of
+        Ps when length(Ps) < N, Tries > 0 -> timer:sleep(50), wait_pids(F, N, Tries - 1);
+        Ps -> Ps
+    end.
+
+%% A `kill' whose first N calls raise like os:cmd/1 without a descriptor.
+kill_failing(N) ->
+    Calls = counters:new(1, []),
+    fun(OsPid) ->
+        counters:add(Calls, 1, 1),
+        case counters:get(Calls, 1) =< N of
+            true -> error(badarg);
+            false -> os:cmd("kill -KILL " ++ integer_to_list(OsPid))
+        end
+    end.
 
 not_started_test() ->
     stop(emquest_stridon),
