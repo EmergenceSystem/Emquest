@@ -11,6 +11,15 @@
 %%% token length before `onyx:run', mean pooling over the tokens, L2
 %%% normalisation. Vectors come back as float lists.
 %%%
+%%% With `stridon_bin' and `stridon_model' set and present,
+%%% `embed_many/1,2' takes its vectors from {@link emquest_stridon}, a much
+%%% faster external program running the same model; only the tokenizer is
+%%% then loaded from `model_dir'. A failed stridon request is tried once
+%%% more, with a new child; if that fails too, with time left, the ONNX
+%%% model takes over. Its session is loaded the first time this happens (the
+%%% request answers `error', like any request during a load) and then stays
+%%% in memory until the node restarts.
+%%%
 %%% Concurrency: encoding runs inside the gen_server, so calls are
 %%% serialised. A call carries its own deadline (the caller's timeout):
 %%% the server stops encoding and answers `error' once it has passed, and
@@ -28,9 +37,13 @@
 -define(MAX_TOKENS, 128).
 -define(DEFAULT_TIMEOUT, 4000).
 -define(RETRY_AFTER_MS, 60000).
+%% Texts per request to stridon. Small, so that a slow long list still gets
+%% answers: only a request without any counts as a failure of the child.
+-define(STRIDON_TEXTS, 16).
 
-%% Per model dir: ready (model map), loading (async loader running), or
-%% failed (monotonic ms of the failure; retried after ?RETRY_AFTER_MS).
+%% Per model dir, or {tok, Dir} for its tokenizer alone: ready (model map),
+%% loading (async loader running), or failed (monotonic ms of the failure;
+%% retried after ?RETRY_AFTER_MS).
 -type slot() :: {ready, map()} | loading | {failed, integer()}.
 -record(st, {slots = #{} :: #{term() => slot()},
              %% running loaders: pid => {monitor ref, dir}
@@ -62,19 +75,26 @@ embed_many(Texts) -> embed_many(Texts, ?DEFAULT_TIMEOUT).
 embed_many(Texts, Timeout) ->
     case enabled() of
         false -> error;
-        true -> embed_many_dir(emconf:get_string("evidence", "model_dir", ""), Texts, Timeout)
+        true ->
+            Dir = emconf:get_string("evidence", "model_dir", ""),
+            case emquest_stridon:configured() of
+                undefined -> embed_many_dir(Dir, Texts, Timeout);
+                Command -> call({stridon, Command, Dir}, Texts, Timeout)
+            end
     end.
 
-%% @doc Embed texts with the model in Dir, regardless of configuration.
+%% @doc Embed texts with the ONNX model in Dir, regardless of configuration.
 -spec embed_many_dir(file:filename(), [binary()], timeout()) -> {ok, [[float()]]} | error.
-embed_many_dir(_Dir, [], _Timeout) ->
+embed_many_dir(Dir, Texts, Timeout) -> call(Dir, Texts, Timeout).
+
+call(_With, [], _Timeout) ->
     {ok, []};
-embed_many_dir(Dir, Texts, Timeout) when is_list(Texts) ->
+call(With, Texts, Timeout) when is_list(Texts) ->
     Deadline = case Timeout of
                    infinity -> infinity;
                    _ -> now_ms() + Timeout
                end,
-    try gen_server:call(?MODULE, {embed, Dir, Texts, Deadline}, Timeout)
+    try gen_server:call(?MODULE, {embed, With, Texts, Deadline}, Timeout)
     catch _:_ -> error
     end.
 
@@ -88,7 +108,12 @@ init(Opts) ->
                   {ok, D} -> D;
                   error ->
                       case enabled() of
-                          true -> emconf:get_string("evidence", "model_dir", "");
+                          true ->
+                              Dir = emconf:get_string("evidence", "model_dir", ""),
+                              case emquest_stridon:configured() of
+                                  undefined -> Dir;
+                                  _ -> {tok, Dir}
+                              end;
                           false -> undefined
                       end
               end,
@@ -97,22 +122,24 @@ init(Opts) ->
 handle_continue({preload, undefined}, S) -> {noreply, S};
 handle_continue({preload, Dir}, S) -> {noreply, start_load(Dir, S)}.
 
-handle_call({embed, Dir, Texts, Deadline}, _From, S = #st{slots = Sl}) ->
-    case maps:get(Dir, Sl, undefined) of
+handle_call({embed, {stridon, Command, Dir}, Texts, Deadline}, From, S) ->
+    case slot({tok, Dir}, S) of
+        {ready, #{tok := Tok}} ->
+            case stridon_all(Command, Tok, Texts, Deadline) of
+                {ok, _} = Ok -> {reply, Ok, S};
+                error -> {reply, error, S};
+                failed -> handle_call({embed, Dir, Texts, Deadline}, From, S)
+            end;
+        {error, S1} -> {reply, error, S1}
+    end;
+handle_call({embed, Dir, Texts, Deadline}, _From, S) ->
+    case slot(Dir, S) of
         {ready, Model} ->
             Reply = try encode_all(Model, Texts, Deadline)
                     catch _:_ -> error
                     end,
             {reply, Reply, S};
-        loading ->
-            {reply, error, S};
-        {failed, At} ->
-            case now_ms() - At >= ?RETRY_AFTER_MS of
-                true -> {reply, error, start_load(Dir, S)};
-                false -> {reply, error, S}
-            end;
-        undefined ->
-            {reply, error, start_load(Dir, S)}
+        {error, S1} -> {reply, error, S1}
     end;
 handle_call(_, _, S) -> {reply, error, S}.
 
@@ -148,6 +175,19 @@ handle_info(_, S) -> {noreply, S}.
 
 now_ms() -> erlang:monotonic_time(millisecond).
 
+%% The loaded slot of Key, or `error', having started a load if one is due.
+slot(Key, S = #st{slots = Sl}) ->
+    case maps:get(Key, Sl, undefined) of
+        {ready, _} = Ready -> Ready;
+        loading -> {error, S};
+        {failed, At} ->
+            case now_ms() - At >= ?RETRY_AFTER_MS of
+                true -> {error, start_load(Key, S)};
+                false -> {error, S}
+            end;
+        undefined -> {error, start_load(Key, S)}
+    end.
+
 start_load(Dir, S = #st{slots = Sl, loaders = Ls, loader = Loader}) ->
     Self = self(),
     {Pid, Ref} = spawn_monitor(fun() ->
@@ -162,11 +202,50 @@ encode_all(Model, Texts, Deadline) ->
 
 encode_all(_Model, [], _Deadline, Acc) -> {ok, lists:reverse(Acc)};
 encode_all(Model, [T | Rest], Deadline, Acc) ->
-    case Deadline =/= infinity andalso now_ms() >= Deadline of
+    case expired(Deadline) of
         true -> error;
         false -> encode_all(Model, Rest, Deadline, [encode(Model, T) | Acc])
     end.
 
+expired(Deadline) -> Deadline =/= infinity andalso now_ms() >= Deadline.
+
+%% Same with stridon, a few texts per request. `failed': it did not
+%% answer and there is time left; `error': no other encoder would help
+%% (too little time, or a text cannot be tokenized).
+stridon_all(Command, Tok, Texts, Deadline) ->
+    stridon_all(Command, Tok, Texts, Deadline, []).
+
+stridon_all(_Command, _Tok, [], _Deadline, Acc) -> {ok, lists:append(lists:reverse(Acc))};
+stridon_all(Command, Tok, Texts, Deadline, Acc) ->
+    {Now, Later} = lists:split(min(?STRIDON_TEXTS, length(Texts)), Texts),
+    Reply = case expired(Deadline) of
+                true -> late;
+                false ->
+                    try [ids(Tok, T) || T <- Now] of
+                        Ids -> stridon_twice(Command, Ids, Deadline)
+                    catch _:_ -> bad_text
+                    end
+            end,
+    case Reply of
+        {ok, Vecs} -> stridon_all(Command, Tok, Later, Deadline, [Vecs | Acc]);
+        error -> failed;
+        _ -> error
+    end.
+
+%% One failure is not worth loading ONNX: try once more, with a new child.
+stridon_twice(Command, Ids, Deadline) ->
+    case emquest_stridon:embed(Command, Ids, Deadline) of
+        error -> emquest_stridon:embed(Command, Ids, Deadline);
+        Reply -> Reply
+    end.
+
+load({tok, Dir}) ->
+    try
+        {ok, Tok} = tok:load(filename:join(Dir, "tokenizer.json")),
+        #{tok => Tok}
+    catch
+        C:R -> {error, {C, R}}
+    end;
 load(Dir) ->
     try
         {ok, Tok} = tok:load(filename:join(Dir, "tokenizer.json")),
@@ -183,15 +262,20 @@ load(Dir) ->
 
 encode(#{tok := Tok, sess := Sess, dtype := DT, names := Names, out := Out, dim := Dim},
        Text) ->
-    {IdsBin, MaskBin, _} = tok:encode(Tok#{max_length => ?MAX_TOKENS}, Text),
-    N = length([1 || <<1:32/signed-little>> <= MaskBin]),
-    Ids = binary:part(IdsBin, 0, N * 4),
+    Ids = ids(Tok, Text),
+    N = byte_size(Ids) div 4,
     All = #{<<"input_ids">> => {int(Ids, DT), [1, N], DT},
             <<"attention_mask">> => {int(ones(N), DT), [1, N], DT},
             <<"token_type_ids">> => {int(zeros(N), DT), [1, N], DT}},
     {ok, Outs} = onyx:run(Sess, maps:with(Names, All)),
     {Hidden, _Shape, f32} = maps:get(Out, Outs),
     normalize(mean_rows(Hidden, N, Dim)).
+
+%% Token ids of a text (i32 little endian), without the padding.
+ids(Tok, Text) ->
+    {IdsBin, MaskBin, _} = tok:encode(Tok#{max_length => ?MAX_TOKENS}, Text),
+    N = length([1 || <<1:32/signed-little>> <= MaskBin]),
+    binary:part(IdsBin, 0, N * 4).
 
 ones(N) -> binary:copy(<<1:32/signed-little>>, N).
 zeros(N) -> binary:copy(<<0:32/signed-little>>, N).

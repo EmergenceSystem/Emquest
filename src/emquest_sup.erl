@@ -143,6 +143,16 @@ init([]) ->
         type     => worker,
         modules  => [emquest_health]
     },
+    %% before the encoder, which calls it; the shutdown time lets it kill
+    %% its external program
+    StridonChild = #{
+        id       => emquest_stridon,
+        start    => {emquest_stridon, start_link, []},
+        restart  => permanent,
+        shutdown => 5000,
+        type     => worker,
+        modules  => [emquest_stridon]
+    },
     EncoderChild = #{
         id       => emquest_encoder,
         start    => {emquest_encoder, start_link, []},
@@ -152,7 +162,7 @@ init([]) ->
         modules  => [emquest_encoder]
     },
     {ok, {#{strategy => one_for_one, intensity => 5, period => 10},
-          ListenerChildren ++ [PopChild, LibrarianChild, HealthChild, EncoderChild]}}.
+          ListenerChildren ++ [PopChild, LibrarianChild, HealthChild, StridonChild, EncoderChild]}}.
 
 %%====================================================================
 %% Internal

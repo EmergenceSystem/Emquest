@@ -120,6 +120,29 @@ The `[em_disco] pop_port` is the UDP gossip port emquest uses to seed its peer t
 (contacts em_disco at startup). `[emquest] pop_port` is emquest's own gossip listen
 port.
 
+### Sentence encoder
+
+Semantic ranking uses the vectors of a multilingual MiniLM model. It is off by default:
+
+```ini
+[evidence]
+encoder       = on
+; directory of tokenizer.json and model.onnx
+model_dir     = /path/to/model
+; optional: the stridon program and its model file
+stridon_bin   = /path/to/stridon
+stridon_model = /path/to/minilm.senc
+```
+
+`encoder = on` with `model_dir` runs `model.onnx` inside the node. When `stridon_bin` and
+`stridon_model` are also set and both files exist, the vectors come from
+`stridon embed` instead, a separate and much faster program that Emquest starts and stops
+itself. `model_dir` is still needed: the tokenizer is read from it, and `model.onnx` is
+loaded only if stridon fails twice in a row for a request. Once loaded, it stays in memory
+(about 470 MB) until the node restarts. A failed stridon is restarted at the next request,
+or after a minute when it keeps failing. After changing the stridon settings or replacing
+its files, restart the node.
+
 ---
 
 ## On-device summary (SLM)

@@ -118,6 +118,157 @@ expired_deadline_stops_encoding_test() ->
     stop(),
     ?assertEqual(error, R).
 
+%% --- stridon ---
+
+%% configured, but the files are missing: straight to ONNX
+stridon_missing_uses_onnx_test() ->
+    Me = self(),
+    Conf = stridon_conf({"/nowhere/stridon", "/nowhere/model"}, "d"),
+    try
+        ?assertEqual(undefined, emquest_stridon:configured()),
+        {ok, _} = restart(#{loader => fun(K) -> Me ! {load, K}, {error, nope} end}),
+        receive {load, K} -> ?assertEqual("d", K) after 1000 -> ?assert(false) end,
+        ?assertEqual(error, emquest_encoder:embed_many([<<"a">>]))
+    after
+        stop(),
+        conf_restore(Conf)
+    end.
+
+supervised_test() ->
+    Old = os:getenv("EMQUEST_HTTP"),
+    os:putenv("EMQUEST_HTTP", "false"),
+    {ok, {_, Children}} = emquest_sup:init([]),
+    case Old of false -> os:unsetenv("EMQUEST_HTTP"); _ -> os:putenv("EMQUEST_HTTP", Old) end,
+    ?assertMatch([#{start := {emquest_stridon, start_link, []}, restart := permanent}],
+                 [C || C = #{id := emquest_stridon} <- Children]).
+
+stridon_test_() ->
+    case os:type() of
+        {unix, _} ->
+            [{timeout, 60, {Name, fun() -> with_stridon(Script, Test) end}}
+             || {Name, Script, Test} <-
+                    [{"vectors", "ok", fun stridon_vectors/1},
+                     {"exit, then back", "exit", fun stridon_exit/1},
+                     {"one failure", "exit\nok", fun stridon_one_failure/1},
+                     {"too little time", "ok", fun stridon_too_little_time/1},
+                     {"deadline", "ok hang", fun stridon_deadline/1},
+                     {"bad text", "ok", fun stridon_bad_text/1}]];
+        _ -> []
+    end.
+
+%% 40 texts of 1 to 40 words "a" (id 3), in order, over several requests
+%% and without loading ONNX: a fake vector is [first id, ids, sum of ids],
+%% [CLS] is 1 and [SEP] 2
+stridon_vectors(_) ->
+    Texts = [iolist_to_binary(lists:duplicate(N, <<"a ">>)) || N <- lists:seq(1, 40)],
+    ?assertEqual({ok, [[1.0, N + 2.0, 3.0 * N + 3.0] || N <- lists:seq(1, 40)]},
+                 emquest_encoder:embed_many(Texts, 20000)),
+    %% cut at 128 tokens
+    ?assertEqual({ok, [[1.0, 128.0, 381.0]]},
+                 emquest_encoder:embed_many([binary:copy(<<"a ">>, 500)], 20000)),
+    ?assertEqual({ok, []}, emquest_encoder:embed_many([])),
+    ?assertEqual([], onnx_loads()).
+
+stridon_exit(F) ->
+    ?assertEqual(error, emquest_encoder:embed_many([<<"a">>], 20000)),
+    timer:sleep(200),
+    ?assertEqual([dir()], onnx_loads()),
+    emquest_stridon_tests:fake_script(F, "ok"),
+    ?assertEqual({ok, [[1.0, 3.0, 6.0]]}, emquest_encoder:embed_many([<<"a">>], 20000)).
+
+%% a single failure is retried with a new child, not with ONNX
+stridon_one_failure(F) ->
+    ?assertEqual({ok, [[1.0, 3.0, 6.0]]}, emquest_encoder:embed_many([<<"a">>], 20000)),
+    ?assertEqual(2, length(emquest_stridon_tests:pids(F))),
+    ?assertEqual([], onnx_loads()).
+
+%% 16 texts of 128 tokens in 1.5 s: no child is lost and ONNX is not loaded
+stridon_too_little_time(F) ->
+    {ok, _} = emquest_encoder:embed_many([<<"a">>], 20000),
+    Long = lists:duplicate(16, binary:copy(<<"a ">>, 200)),
+    ?assertEqual(error, emquest_encoder:embed_many(Long, 1500)),
+    ?assertMatch({ok, _}, emquest_encoder:embed_many(Long, 20000)),
+    ?assertEqual(1, length(emquest_stridon_tests:pids(F))),
+    ?assertEqual([], onnx_loads()).
+
+%% no time left: ONNX would not help, so it is not loaded
+stridon_deadline(_) ->
+    {ok, _} = emquest_encoder:embed_many([<<"a">>], 20000),
+    {Us, R} = timer:tc(fun() -> emquest_encoder:embed_many([<<"a">>], 500) end),
+    ?assertEqual(error, R),
+    ?assert(Us < 1000000),
+    timer:sleep(1200),
+    ?assertEqual([], onnx_loads()),
+    ?assertMatch({ok, _}, emquest_encoder:embed_many([<<"a">>], 20000)).
+
+stridon_bad_text(_) ->
+    ?assertEqual(error, emquest_encoder:embed_many([<<"a">>, not_a_text], 20000)),
+    ?assertEqual([], onnx_loads()),
+    ?assertMatch({ok, _}, emquest_encoder:embed_many([<<"a">>], 20000)).
+
+%% the real ONNX model takes over from a child that always exits
+stridon_onnx_fallback_test_() ->
+    case {os:type(), os:getenv("EMQUEST_MODEL_DIR")} of
+        {{unix, _}, Dir} when is_list(Dir) ->
+            {timeout, 120, fun() -> stridon_onnx_fallback(Dir) end};
+        _ -> []
+    end.
+
+stridon_onnx_fallback(Dir) ->
+    F = emquest_stridon_tests:fake("exit"),
+    Conf = stridon_conf(F, Dir),
+    try
+        {ok, _} = emquest_stridon:start_link(),
+        {ok, _} = restart(#{}),
+        [V] = wait_vectors([<<"tour Eiffel">>], 200),
+        ?assertEqual(384, length(V))
+    after
+        stop(),
+        emquest_stridon_tests:stop(emquest_stridon),
+        conf_restore(Conf),
+        emquest_stridon_tests:cleanup(F)
+    end.
+
+wait_vectors(Texts, N) when N > 0 ->
+    case emquest_encoder:embed_many(Texts, 30000) of
+        {ok, Vs} -> Vs;
+        error -> timer:sleep(200), wait_vectors(Texts, N - 1)
+    end.
+
+with_stridon(Script, Test) ->
+    F = emquest_stridon_tests:fake(Script),
+    ok = filelib:ensure_dir(filename:join(dir(), "x")),
+    ok = file:write_file(filename:join(dir(), "tokenizer.json"),
+                         json:encode(#{model => #{type => <<"WordPiece">>, unk_token => <<"[UNK]">>,
+                                                  vocab => #{<<"[UNK]">> => 0, <<"[CLS]">> => 1,
+                                                             <<"[SEP]">> => 2, <<"a">> => 3}}})),
+    Conf = stridon_conf(F, dir()),
+    Me = self(),
+    Loader = fun({tok, D}) -> {ok, T} = tok:load(filename:join(D, "tokenizer.json")), #{tok => T};
+                (D) -> Me ! {onnx_load, D}, {error, nope}
+             end,
+    try
+        {ok, _} = emquest_stridon:start_link(),
+        {ok, _} = restart(#{loader => Loader}),
+        timer:sleep(300),
+        Test(F)
+    after
+        stop(),
+        emquest_stridon_tests:stop(emquest_stridon),
+        conf_restore(Conf),
+        emquest_stridon_tests:cleanup(F),
+        file:del_dir_r(dir())
+    end.
+
+onnx_loads() ->
+    receive {onnx_load, D} -> [D | onnx_loads()] after 0 -> [] end.
+
+dir() -> filename:join(os_tmp(), "emq_tok_" ++ os:getpid()).
+
+stridon_conf({Bin, Model}, Dir) ->
+    conf_override(["[evidence]\nencoder = on\nmodel_dir = ", Dir,
+                   "\nstridon_bin = ", Bin, "\nstridon_model = ", Model, "\n"]).
+
 %% Point HOME at a temp dir holding an emergence.conf (both the unix and
 %% the windows lookup locations); restored by conf_restore/1.
 conf_override(Conf) ->
