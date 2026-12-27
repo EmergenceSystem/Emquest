@@ -5,13 +5,17 @@
          init_per_testcase/2, end_per_testcase/2]).
 -export([evidence_after_reorder/1, evidence_on_slow_wiki/1,
          evidence_on_cached_replay/1, evidence_from_raw_items/1,
-         cached_evidence_skips_wiki/1, empty_wiki_not_cached/1]).
+         cached_evidence_skips_wiki/1, empty_wiki_not_cached/1,
+         wiki_two_articles/1, wiki_retries_when_busy/1]).
+%% encode fun for wiki_two_articles/1
+-export([encode/2]).
 
 -define(QPORT, 19621).
 -define(WPORT, 19622).
 
 all() -> [evidence_after_reorder, evidence_on_slow_wiki, evidence_on_cached_replay, evidence_from_raw_items,
-       cached_evidence_skips_wiki, empty_wiki_not_cached].
+       cached_evidence_skips_wiki, empty_wiki_not_cached,
+       wiki_two_articles, wiki_retries_when_busy].
 
 init_per_suite(Config) ->
     %% spec-sheet cards must not reach the real Wikipedia from tests (an empty base is never allowed: they fail at once)
@@ -43,6 +47,7 @@ end_per_testcase(_Case, _Config) ->
     cowboy:stop_listener(ev_wiki_listener),
     application:unset_env(emquest, evidence_wiki_url),
     application:unset_env(emquest, mock_wiki_slow),
+    application:unset_env(emquest, mock_wiki_busy),
     ok.
 
 unique(Prefix) ->
@@ -77,7 +82,7 @@ evidence_on_slow_wiki(_Config) ->
     T0 = erlang:monotonic_time(millisecond),
     Resp = post(unique(<<"tour eiffel slow ">>)),
     Elapsed = erlang:monotonic_time(millisecond) - T0,
-    true = Elapsed < 4500,
+    true = Elapsed < 7500,
     {match, _} = re:run(Resp, <<"\"type\":\"evidence\"">>),
     ok.
 
@@ -149,6 +154,30 @@ empty_wiki_not_cached(_Config) ->
             false = is_cached(<<"evidence:", Q/binary>>),
             ok
     end.
+
+%% Two articles, best first (here two searches outvote the meaning), without
+%% the off-topic one; positions run on across articles.
+wiki_two_articles(_Config) ->
+    Cands = emquest_wiki:fetch(<<"soleil">>, erlang:monotonic_time(millisecond) + 4000, fun ?MODULE:encode/2),
+    [{<<"Soleil">>, 0}, {<<"Vitesse">>, 1}, {<<"Vitesse">>, 2}] = [{T, P} || #{title := T, pos := P} <- Cands],
+    %% without the encoder a title must name the subject
+    [<<"Soleil">>] = [T || #{title := T} <- emquest_wiki:fetch(
+        <<"soleil">>, erlang:monotonic_time(millisecond) + 4000, fun(_, _) -> error end)],
+    ok.
+
+encode(Texts, Limit) when Limit > 0 ->
+    {ok, [case T of
+              <<"soleil">> -> [1.0, 0.0];
+              <<"Vitesse. La", _/binary>> -> [0.9, 0.436];
+              <<"Soleil. Une", _/binary>> -> [0.5, 0.866];
+              <<"Hors sujet. ">> -> [0.0, 1.0]
+          end || T <- Texts]}.
+
+wiki_retries_when_busy(_Config) ->
+    application:set_env(emquest, mock_wiki_busy, 1),
+    [_ | _] = emquest_wiki:fetch(<<"tour eiffel">>, erlang:monotonic_time(millisecond) + 4000, none),
+    0 = application:get_env(emquest, mock_wiki_busy, none),
+    ok.
 
 is_cached(Key) ->
     case catch em_cache:get_from_cache(Key) of

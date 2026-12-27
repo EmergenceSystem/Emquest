@@ -10,9 +10,22 @@ init(Req0, State) ->
         _ -> ok
     end,
     Qs = maps:from_list(cowboy_req:parse_qs(Req0)),
+    Busy = application:get_env(emquest, mock_wiki_busy, 0),
     Body = case Qs of
-        #{<<"list">> := <<"search">>} ->
-            #{<<"query">> => #{<<"search">> => [#{<<"title">> => <<"Tour Eiffel">>}]}};
+        #{<<"generator">> := <<"search">>} when Busy > 0 ->
+            application:set_env(emquest, mock_wiki_busy, Busy - 1),
+            #{<<"error">> => #{<<"code">> => <<"cirrussearch-too-busy-error">>}};
+        #{<<"generator">> := <<"search">>, <<"gsrsearch">> := <<"soleil", _/binary>>} ->
+            #{<<"query">> => #{<<"pages">> => #{
+                <<"1">> => #{<<"title">> => <<"Soleil">>, <<"index">> => 1, <<"extract">> => <<"Une étoile parmi d'autres."/utf8>>},
+                <<"2">> => #{<<"title">> => <<"Vitesse">>, <<"index">> => 2, <<"extract">> => <<"La lumière voyage vite."/utf8>>},
+                <<"3">> => #{<<"title">> => <<"Hors sujet">>, <<"index">> => 3}}}};
+        #{<<"titles">> := <<"Soleil">>} -> page(<<"Le Soleil est une étoile."/utf8>>);
+        #{<<"titles">> := <<"Vitesse">>} -> page(<<"La lumière met huit minutes. Elle vient du Soleil."/utf8>>);
+        #{<<"generator">> := <<"search">>} ->
+            #{<<"query">> => #{<<"pages">> => #{<<"1">> =>
+                #{<<"title">> => <<"Tour Eiffel">>, <<"index">> => 1,
+                  <<"extract">> => <<"La tour Eiffel est une tour de fer.">>}}}};
         #{<<"prop">> := <<"extracts">>} ->
             Extract = unicode:characters_to_binary("La tour Eiffel est une tour de fer située à Paris. "
                         "La tour Eiffel mesure 324 mètres de hauteur. "
@@ -24,3 +37,5 @@ init(Req0, State) ->
     Req = cowboy_req:reply(200, #{<<"content-type">> => <<"application/json">>},
                            iolist_to_binary(json:encode(Body)), Req0),
     {ok, Req, State}.
+
+page(Extract) -> #{<<"query">> => #{<<"pages">> => #{<<"1">> => #{<<"extract">> => Extract}}}}.

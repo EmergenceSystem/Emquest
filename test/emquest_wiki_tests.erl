@@ -1,25 +1,35 @@
 -module(emquest_wiki_tests).
 -include_lib("eunit/include/eunit.hrl").
 
-best_article_prefers_main_test() ->
-    ?assertEqual({ok, <<"Pont du Gard">>},
-        emquest_wiki:best_article([<<"Le Pont du Gard (Hubert Robert)">>, <<"Pont du Gard">>],
-                                  [<<"pont">>, <<"gard">>])).
-best_article_ignores_histoire_test() ->
-    ?assertEqual({ok, <<"Londres">>},
-        emquest_wiki:best_article([<<"Histoire de Londres">>, <<"Londres">>],
-                                  [<<"histoire">>, <<"londre">>])).
-best_article_requires_a_subject_word_test() ->
-    ?assertEqual(none, emquest_wiki:best_article([<<"Liste des ponts">>], [<<"gard">>])).
-best_article_prefers_more_words_test() ->
-    ?assertEqual({ok, <<"Tour Eiffel">>},
-        emquest_wiki:best_article([<<"Eiffel">>, <<"Tour Eiffel">>], [<<"tour">>, <<"eiffel">>])).
-best_article_ties_by_search_order_test() ->
-    ?assertEqual({ok, <<"Pont A">>},
-        emquest_wiki:best_article([<<"Pont A">>, <<"Pont B">>], [<<"pont">>])).
+arts(Titles) -> [{T, <<>>} || T <- Titles].
+rank(A, B, Close) -> emquest_wiki:rank_articles(arts(A), arts(B), {close, Close}).
+
+rank_by_meaning_test() ->
+    %% first in both searches, but further from the question
+    ?assertEqual([<<"B">>, <<"A">>],
+        rank([<<"A">>, <<"B">>, <<"C">>], [<<"B">>, <<"A">>], #{<<"A">> => 0.5, <<"B">> => 0.8, <<"C">> => 0.6})).
+rank_drops_off_topic_test() ->
+    ?assertEqual([<<"A">>], rank([<<"A">>, <<"B">>], [<<"A">>], #{<<"A">> => 0.5, <<"B">> => 0.2})),
+    ?assertEqual([], rank([<<"A">>], [], #{<<"A">> => 0.1})),
+    ?assertEqual([], rank([], [], #{})).
+rank_puts_works_last_test() ->
+    Film = <<"Lune (film, 1950)">>,
+    ?assertEqual([<<"Lune">>, Film], rank([Film, <<"Lune">>], [Film], #{Film => 0.9, <<"Lune">> => 0.5})).
+rank_without_encoder_test() ->
+    Rank = fun(A, B, S) -> emquest_wiki:rank_articles(arts(A), arts(B), {subject, S}) end,
+    ?assertEqual([<<"Pont du Gard">>],
+        Rank([<<"Rome">>, <<"Pont du Gard">>], [<<"Pont du Gard">>], [<<"pont">>, <<"gard">>])),
+    %% "histoire" does not name a subject
+    ?assertEqual([], Rank([<<"Histoire de Rome">>], [], [<<"histoire">>, <<"londre">>])).
 parse_search_test() ->
-    ?assertEqual([<<"A">>, <<"B">>],
-        emquest_wiki:parse_search(<<"{\"query\":{\"search\":[{\"title\":\"A\"},{\"title\":\"B\"}]}}">>)),
+    Body = fun(T) -> iolist_to_binary(json:encode(T)) end,
+    ?assertEqual([{<<"A">>, <<"Intro.">>}, {<<"B">>, <<>>}],
+        emquest_wiki:parse_search(Body(#{query => #{pages => #{
+            <<"7">> => #{title => <<"B">>, index => 3},
+            <<"8">> => #{title => <<"D">>, index => 2, pageprops => #{disambiguation => <<>>}},
+            <<"9">> => #{title => <<"A">>, index => 1, extract => <<"Intro.">>}}}}))),
+    ?assertEqual(busy, emquest_wiki:parse_search(Body(#{error => #{code => <<"cirrussearch-too-busy-error">>}}))),
+    ?assertEqual([], emquest_wiki:parse_search(Body(#{batchcomplete => <<>>}))),
     ?assertEqual([], emquest_wiki:parse_search(<<"not json">>)).
 parse_extract_test() ->
     ?assertEqual(<<"Texte.">>,

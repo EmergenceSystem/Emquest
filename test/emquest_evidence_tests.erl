@@ -115,8 +115,8 @@ encoder_receives_unmatched_wiki_sentences_test() ->
     Out = emquest_evidence:select(<<"grand prix las vegas">>, Items ++ Wiki,
                                   #{budget => 450, per_page => 10, mode => {encoder, Enc}}),
     receive {encoded, Texts} ->
-        %% query + 1 lexical item + the 3 wiki sentences past the lead (6)
-        ?assertEqual(5, length(Texts))
+        %% query + 1 lexical item + the 8 wiki sentences past the lead (1)
+        ?assertEqual(10, length(Texts))
     after 0 -> ?assert(false) end,
     ?assertEqual(9, length([1 || #{source := <<"wikipedia">>} <- Out])).
 
@@ -130,10 +130,11 @@ wiki_lead_kept_with_score_zero_test() ->
     Wiki = [wiki(0, <<"Une ville du Nevada connue pour ses casinos.">>)],
     ?assertMatch([#{source := <<"wikipedia">>}], emquest_evidence:select(<<"grand prix las vegas">>, Wiki, opts())).
 
-wiki_lead_at_most_six_test() ->
-    E = emquest_evidence:select(<<"grand prix las vegas">>, wiki_sentences(10), opts()),
-    ?assertEqual(6, length(E)),
-    ?assertEqual([wiki_text(I) || I <- lists:seq(0, 5)], [T || #{text := T} <- E]).
+wiki_lead_is_one_sentence_test() ->
+    %% only the opening is kept whatever its score; the rest must match
+    Answer = wiki(7, <<"Le grand prix de Las Vegas se court en novembre.">>),
+    E = emquest_evidence:select(<<"grand prix las vegas">>, wiki_sentences(7) ++ [Answer], opts()),
+    ?assertEqual([wiki_text(0), maps:get(text, Answer)], [T || #{text := T} <- E]).
 
 wiki_lead_budget_test() ->
     E = emquest_evidence:select(<<"grand prix las vegas">>, wiki_sentences(6),

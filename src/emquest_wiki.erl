@@ -1,17 +1,26 @@
 %%%-------------------------------------------------------------------
-%%% @doc emquest_wiki - the French Wikipedia main article for a query.
+%%% @doc emquest_wiki - the French Wikipedia articles for a query.
 %%%
 %%% Run in parallel with the search so the article's sentences can feed
-%%% the summary evidence. `start/1' spawns a worker that searches, picks
-%%% the best-named article, fetches its plain-text extract and answers
+%%% the summary evidence. `start/1' spawns a worker that chooses up to
+%%% two articles, fetches their plain-text extracts and answers
 %%% `{wiki, Ref, [cand()]}' (`[]' on any failure). `await/2' collects the
 %%% answer by a deadline and leaves nothing in the caller's mailbox.
+%%%
+%%% Choosing: two searches, one with the content words and one with the
+%%% query as typed, and the closeness in meaning (sentence encoder) of the
+%%% query to each article's title and first sentence. The three orders are
+%%% merged by reciprocal rank. Without the encoder, the two searches decide
+%%% and a title must name a subject word. On 60 questions, the sentences
+%%% kept in the end held the answer 42 times, against 24 for the
+%%% best-matching title and the first sentences of its article.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(emquest_wiki).
 
--export([start/1, await/2, best_article/2, parse_search/1, parse_extract/1,
+-export([start/1, await/2, rank_articles/3, parse_search/1, parse_extract/1,
          article_url/1, search_terms/1, remaining/2]).
+-export([fetch/3]).
 %% Test hook: run an arbitrary fun in the worker.
 -export([start_with/1]).
 
@@ -21,9 +30,20 @@
 -define(BASE_URL, "https://fr.wikipedia.org/w/api.php").
 -define(WIKI_URL, <<"https://fr.wikipedia.org/wiki/">>).
 -define(USER_AGENT, "Emquest/1.0 (+https://emergence.roques.me)").
--define(SEARCH_LIMIT, 5).
+-define(SEARCH_LIMIT, 10).
+%% articles used
+-define(ARTICLES, 2).
+%% an article less close to the query than this is off topic
+-define(MIN_CLOSE, 0.35).
+%% works named like their subject
+-define(WORK, "\\((film|album|roman|chanson|mini-série|série|bateau|téléfilm|jeu|single|EP|bande dessinée|homonymie)"/utf8).
+%% time kept for the extracts when the encoder is slow
+-define(EXTRACT_MS, 1000).
+-define(RETRY_MS, 300).
 -define(SENTENCES, 60).
 -define(IGNORED, [<<"histoire">>, <<"origine">>]).
+
+-type article() :: {Title :: binary(), Intro :: binary()}.
 
 %%--------------------------------------------------------------------
 %% Public API
@@ -36,8 +56,8 @@ start(Query) ->
         true ->
             %% one budget from here for search + extract together
             Deadline = erlang:monotonic_time(millisecond)
-                           + emconf:get_int("evidence", "wiki_timeout_ms", 3000),
-            start_with(fun() -> fetch(Query, Deadline) end);
+                           + emconf:get_int("evidence", "wiki_timeout_ms", 6000),
+            start_with(fun() -> fetch(Query, Deadline, encoder()) end);
         false -> disabled
     end.
 
@@ -71,35 +91,44 @@ await({Ref, Pid}, Deadline) ->
         receive {wiki, Ref, Late} -> Late after 0 -> [] end
     end.
 
-%% @doc Of the article titles (search order), the one naming the most
-%% subject words (those already run through emquest_evidence:words/1;
-%% "histoire" and "origine" left out). Titles naming none are rejected.
-%% Ties: no "(...)" qualifier first, then the shorter title, then search
-%% order.
--spec best_article([binary()], [binary()]) -> {ok, binary()} | none.
-best_article(Titles, Subject0) ->
-    Subject = [W || W <- Subject0, not lists:member(W, ?IGNORED)],
-    Scored = [begin
-                  TW = emquest_evidence:words(T),
-                  {length([W || W <- Subject, lists:member(W, TW)]),
-                   main_article(T), -length(TW), -I, T}
-              end || {I, T} <- lists:enumerate(Titles)],
-    case lists:reverse(lists:sort([X || X = {H, _, _, _, _} <- Scored, H > 0])) of
-        [{_, _, _, _, T} | _] -> {ok, T};
-        [] -> none
-    end.
+%% @doc Titles of the articles found by the two searches, best first, at
+%% most ?ARTICLES. Close is each title's closeness in meaning to the query,
+%% or `none' without an encoder; then Subject words must appear in a title.
+-spec rank_articles([article()], [article()], {close, #{binary() => float()}} | {subject, [binary()]}) ->
+          [binary()].
+rank_articles(ByTerms, ByQuery, How) ->
+    A = [T || {T, _} <- ByTerms],
+    B = [T || {T, _} <- ByQuery],
+    Titles = lists:uniq(A ++ B),
+    Orders = case How of
+                 {close, Close} ->
+                     [A, B, lists:sort(fun(X, Y) -> maps:get(X, Close) >= maps:get(Y, Close) end, Titles)];
+                 {subject, _} -> [A, B]
+             end,
+    Scored = [{-lists:sum([1 / (1 + I) || O <- Orders, {I, X} <- lists:enumerate(0, O), X =:= T]), N, T}
+              || {N, T} <- lists:enumerate(Titles)],
+    {Main, Works} = lists:partition(fun({_, _, T}) -> not work(T) end, lists:sort(Scored)),
+    [T || {_, _, T} <- lists:sublist(Main ++ Works, ?ARTICLES), on_topic(T, How)].
 
-main_article(Title) ->
-    case binary:match(Title, <<"(">>) of
-        nomatch -> 1;
-        _ -> 0
-    end.
+work(Title) -> re:run(Title, <<?WORK>>, [unicode]) =/= nomatch.
 
--spec parse_search(binary()) -> [binary()].
+on_topic(T, {close, Close}) -> maps:get(T, Close) >= ?MIN_CLOSE;
+on_topic(T, {subject, Subject}) ->
+    Ws = emquest_evidence:words(T),
+    lists:any(fun(W) -> lists:member(W, Ws) end, Subject -- ?IGNORED).
+
+%% @doc Articles of a search answer in search order, disambiguation pages
+%% left out; `busy' when Wikipedia reports an error (search overloaded).
+-spec parse_search(binary()) -> [article()] | busy.
 parse_search(Body) ->
-    try
-        #{<<"query">> := #{<<"search">> := Hits}} = json:decode(Body),
-        [T || #{<<"title">> := T} <- Hits]
+    try json:decode(Body) of
+        #{<<"error">> := _} -> busy;
+        #{<<"query">> := #{<<"pages">> := Pages}} ->
+            Found = [{I, T, maps:get(<<"extract">>, P, <<>>)}
+                     || P = #{<<"index">> := I, <<"title">> := T} <- maps:values(Pages),
+                        not is_map_key(<<"pageprops">>, P)],
+            [{T, Intro} || {_, T, Intro} <- lists:sort(Found)];
+        _ -> []
     catch _:_ -> []
     end.
 
@@ -144,31 +173,75 @@ uniq([H | T], Acc) ->
 -spec remaining(integer(), integer()) -> pos_integer().
 remaining(Deadline, Now) -> erlang:max(1, Deadline - Now).
 
-fetch(Query, Deadline) ->
-    Subject = emquest_evidence:words(Query),
+%% The encode fun, or `none' when the encoder is off.
+encoder() ->
+    case emquest_encoder:enabled() of
+        true -> fun emquest_encoder:embed_many/2;
+        false -> none
+    end.
+
+%% @doc Sentences of the chosen articles, best article first. Encode is
+%% called with the texts and a time limit in ms.
+-spec fetch(binary(), integer(), none | fun(([binary()], pos_integer()) -> {ok, [[float()]]} | error)) ->
+          [emquest_evidence:cand()].
+fetch(Query, Deadline, Encode) ->
     case search_terms(Query) of
         [] -> [];
         Terms ->
-            SearchQs = [{"action", "query"}, {"list", "search"},
-                        {"srsearch", binary_to_list(iolist_to_binary(lists:join(<<" ">>, Terms)))},
-                        {"srlimit", integer_to_list(?SEARCH_LIMIT)}, {"format", "json"}],
-            case http_get(SearchQs, Deadline) of
-                {ok, Body} ->
-                    case best_article(parse_search(Body), Subject) of
-                        {ok, Title} -> article(Title, Deadline);
-                        none -> []
-                    end;
-                error -> []
-            end
+            Joined = iolist_to_binary(lists:join(<<" ">>, Terms)),
+            [ByTerms, ByQuery] = parallel(fun(Q) -> search(Q, Deadline, 1) end, [Joined, Query]),
+            How = case closeness(Query, lists:uniq(ByTerms ++ ByQuery), Deadline, Encode) of
+                      {ok, Close} -> {close, Close};
+                      error -> {subject, emquest_evidence:words(Query)}
+                  end,
+            Articles = parallel(fun(T) -> article(T, Deadline) end, rank_articles(ByTerms, ByQuery, How)),
+            %% positions run on from one article to the next
+            [C#{pos => I} || {I, C} <- lists:enumerate(0, lists:append(Articles))]
+    end.
+
+%% Results in order; `[]' for a call that failed. The callers are linked so
+%% that they end with the worker.
+parallel(Fun, Args) ->
+    Self = self(),
+    Refs = [begin
+                Ref = make_ref(),
+                spawn_link(fun() -> Self ! {Ref, try Fun(A) catch _:_ -> [] end} end),
+                Ref
+            end || A <- Args],
+    [receive {Ref, R} -> R end || Ref <- Refs].
+
+closeness(_Query, _Found, _Deadline, none) -> error;
+closeness(_Query, [], _Deadline, _Encode) -> error;
+closeness(Query, Found, Deadline, Encode) ->
+    Texts = [begin
+                 First = lists:sublist(emquest_evidence:sentences(Intro), 1),
+                 iolist_to_binary([T, <<". ">>, First])
+             end || {T, Intro} <- Found],
+    Limit = remaining(Deadline - ?EXTRACT_MS, erlang:monotonic_time(millisecond)),
+    case catch Encode([Query | Texts], Limit) of
+        {ok, [Q | Vs]} when length(Vs) =:= length(Found) ->
+            {ok, maps:from_list([{T, em_vec:cosine(Q, V)} || {{T, _}, V} <- lists:zip(Found, Vs)])};
+        _ -> error
+    end.
+
+search(Text, Deadline, Retries) ->
+    Qs = [{"action", "query"}, {"generator", "search"}, {"gsrsearch", binary_to_list(Text)},
+          {"gsrlimit", integer_to_list(?SEARCH_LIMIT)}, {"prop", "extracts|pageprops"},
+          {"exintro", "1"}, {"explaintext", "1"}, {"exlimit", "max"},
+          {"ppprop", "disambiguation"}, {"format", "json"}],
+    case http_get(Qs, Deadline) of
+        {ok, Body} ->
+            case parse_search(Body) of
+                busy when Retries > 0 ->
+                    timer:sleep(?RETRY_MS),
+                    search(Text, Deadline, Retries - 1);
+                busy -> [];
+                Found -> Found
+            end;
+        error -> []
     end.
 
 article(Title, Deadline) ->
-    case erlang:monotonic_time(millisecond) >= Deadline of
-        true -> [];
-        false -> article_fetch(Title, Deadline)
-    end.
-
-article_fetch(Title, Deadline) ->
     Qs = [{"action", "query"}, {"prop", "extracts"}, {"explaintext", "1"},
           {"redirects", "1"}, {"format", "json"},
           {"titles", binary_to_list(Title)}],

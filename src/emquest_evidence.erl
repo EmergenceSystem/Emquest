@@ -28,7 +28,7 @@
 -define(MAX_ENCODED, 40).
 -define(MIN_SENTENCE_BYTES, 20).
 -define(WIKI, <<"wikipedia">>).
--define(WIKI_LEAD, 6).
+-define(WIKI_LEAD, 1).
 
 -define(STOP, [
     %% French
@@ -200,8 +200,8 @@ select(Query, Cands, Opts) ->
     Kept = walk(Lead ++ sort(Ranked), Budget, PerPage, Dup),
     number(Kept).
 
-%% The first ?WIKI_LEAD Wikipedia candidates in article order lead the
-%% evidence (they are the chosen article); the rest compete by score.
+%% The first ?WIKI_LEAD Wikipedia candidates (the opening of the best
+%% article) lead the evidence; the rest compete by score.
 wiki_lead(Items) ->
     Wiki = lists:sort(fun(#{cand := #{pos := A}}, #{cand := #{pos := B}}) -> A =< B end,
                       [I || I = #{cand := #{source := ?WIKI}} <- Items]),
