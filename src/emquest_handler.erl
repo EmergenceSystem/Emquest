@@ -330,7 +330,7 @@ start_wiki(Query) ->
         true ->
             {emquest_wiki:start(Query),
              erlang:monotonic_time(millisecond)
-                 + emconf:get_int("evidence", "wiki_timeout_ms", 6000)}
+                 + emconf:get_int("evidence", "wiki_timeout_ms", 8000)}
     end.
 
 %% @private Start the card search (`disabled' when the query is neither a

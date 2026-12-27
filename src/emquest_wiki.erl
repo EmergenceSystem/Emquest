@@ -12,7 +12,7 @@
 %%% query to each article's title and first sentence. The three orders are
 %%% merged by reciprocal rank. Without the encoder, the two searches decide
 %%% and a title must name a subject word. On 60 questions, the sentences
-%%% kept in the end held the answer 42 times, against 24 for the
+%%% kept in the end held the answer 40 times, against 24 for the
 %%% best-matching title and the first sentences of its article.
 %%% @end
 %%%-------------------------------------------------------------------
@@ -30,7 +30,7 @@
 -define(BASE_URL, "https://fr.wikipedia.org/w/api.php").
 -define(WIKI_URL, <<"https://fr.wikipedia.org/wiki/">>).
 -define(USER_AGENT, "Emquest/1.0 (+https://emergence.roques.me)").
--define(SEARCH_LIMIT, 10).
+-define(SEARCH_LIMIT, 7).
 %% articles used
 -define(ARTICLES, 2).
 %% an article less close to the query than this is off topic
@@ -56,7 +56,7 @@ start(Query) ->
         true ->
             %% one budget from here for search + extract together
             Deadline = erlang:monotonic_time(millisecond)
-                           + emconf:get_int("evidence", "wiki_timeout_ms", 6000),
+                           + emconf:get_int("evidence", "wiki_timeout_ms", 8000),
             start_with(fun() -> fetch(Query, Deadline, encoder()) end);
         false -> disabled
     end.

@@ -82,7 +82,7 @@ evidence_on_slow_wiki(_Config) ->
     T0 = erlang:monotonic_time(millisecond),
     Resp = post(unique(<<"tour eiffel slow ">>)),
     Elapsed = erlang:monotonic_time(millisecond) - T0,
-    true = Elapsed < 7500,
+    true = Elapsed < 9500,
     {match, _} = re:run(Resp, <<"\"type\":\"evidence\"">>),
     ok.
 
